@@ -42,8 +42,13 @@ SW, SH = 1920.0, 1080.0
 PANEL_W = SW * 0.55                 # 人物面板宽（55%，与新播放器一致）
 PANEL_X = 0.0
 LYR_X = 1102.0                      # 歌词列左缘（文字起点 / 淡入边界都按这条线算）
-LYR_MARK_X = LYR_X - 158.0          # 当前行标记（浅色短横条）左端：必须落在淡出窗口
-LYR_MARK_W = 44.0                   # **左端之外**，否则滚出的字会以半透明残影压在上面（§165）
+# 当前行标记（浅色短横条）：必须**完全**落在歌词安全区内。
+# 安全区左界 = 人物面板右缘 PANEL_W(=1056)。旧值 LYR_X−158 = 944 越界 112px，
+# 横条已经压在实况画面上（§167）。现在 1066~1092，距文字左缘 10px：
+# 只改位置与长度，颜色/粗细/透明度一律不动。
+LYR_MARK_X = LYR_X - 36.0
+LYR_MARK_W = 26.0
+LYR_MARK_H = 3.0
 MARK_ALPHA = 0.46                   # 横条不透明度：它是「指针」不是高亮，压到 0.5 以下
 LYR_W = 722.0                       # 列宽：LYR_X + 722 = 1824 = 底栏时间码右对齐线
 LYR_FADE_R = (LYR_X + LYR_W - 68.0, LYR_X + LYR_W)   # 右缘软淡出（只对「宽于列宽」的行启用）：
@@ -53,15 +58,27 @@ LYR_FADE = (LYR_X - 104.0, LYR_X)   # 左缘软淡出区间（设计坐标 / 屏
                                     # 落在窗口之外，横移永远压不到它，也不会出现「半个字」的断口
 LYR_TOP = 118.0                     # 歌词视口上沿
 LYR_BOT = 902.0                     # 歌词视口下沿（再往下是底栏）
-FOCAL_Y = 296.0                     # 活动行**顶边**（原文+译文整体中心 ≈ 33%，画面上部 1/3）
-BASE_PX = 52.0                      # 歌词主字号（设计像素）—— A 方案的字号量级，不是小字幕
+FOCAL_Y = 296.0                     # 活动行 em 框顶边（画面上部 1/3）
 BASE_WEIGHT = 700                   # 原文一律粗体（A 方案辨识度的来源，不许退成细体）
-LH = 118.0                          # 行高：52px 粗体 + 24px 译文 + 呼吸
-LH_NOTRANS = 92.0                   # 无译文时收紧：52px 配 92px ≈ 1.77 倍行距
-TRANS_PX = 24.0                     # 译文
-TRANS_DY = 64.0                     # 译文相对原文顶的间距
+# ---- 排版参数：中日文各一套，不再共用 ----
+# 共用同一套参数的后果（§167）：汉字是方块字、笔画满格，与假名混排的日文在同样
+# 字号/行距下「视觉密度」完全不同 —— 中文看着挤、日文看着松。汉字视觉重量 ≈ 假名的
+# 1.15 倍，所以中文取略小字号 + 略大行距系数，让两边的字面密度落到同一个观感上。
+#   px     主字号（设计像素）
+#   pitch  行推进（无译文时的相邻两行 em 框顶距）
+#   tr_px  译文字号
+TYPE = {
+    "zh": dict(px=50.0, pitch=96.0, tr_px=23.0),
+    "ja": dict(px=52.0, pitch=92.0, tr_px=24.0),
+}
+TR_EXTRA = 26.0                     # 有译文时行推进的额外量（译文块 + 与下行的呼吸）
+TR_DY = 33.0                        # 译文基线相对原文基线的下移量（成对贴在原文脚下）
 TRANS_K = 0.60                      # 译文 / 原文 的不透明度比例（**常数**：两条曲线同步变化）
 TRANS_WEIGHT = 500                  # 译文与原文同族同风格，只靠字号 + 字重分主次
+PAD_EM = 22.0                       # 原文精灵内边距：要容得下最大模糊半径（6.4×2 超采样 ≈ 19）
+PAD_TR = 12.0                       # 译文精灵内边距
+SCALE_ACT = 0.14                    # 活动行放大比例（围绕 em 框中心对称缩放，不吃上下间距）
+BLUR_MAX = 5.6                      # 未唱行最大模糊（旧值 12：糊成一团灰块，行距会被吃平）
 INK_TINT = 0.22                     # 歌词墨色向画面色相偏移的强度（0 = 纯白，1 = 满色相）
 COVER_SEC = 3.0                     # 片头封面的默认时长（秒，静音）
 TITLE_PX = 74.0
@@ -167,7 +184,9 @@ void main(){
     // 右缘收暗：画面要有边界，但不用画线
     field *= mix(1.0, 0.74, smoothstep(0.86, 1.0, p.x));
 
-    vec3 col = mix(left, field, smoothstep(0.30, 0.62, p.x));
+    // 歌词列的磨砂底：从接缝左侧就开始往 field 过渡，到 0.58(=1114) 已经完全落在
+    // 深色磨砂区里 —— 高亮行（含前缀横条 1066 起）不会压到人物头发/肩膀的高光上（§167）。
+    vec3 col = mix(left, field, smoothstep(0.26, 0.58, p.x));
 
     // 极轻颗粒（材质层：让大面积渐变不出现色带）
     float hn = fract(sin(dot(v_uv * u_res, vec2(12.9898, 78.233)) + u_frame * 3.7) * 43758.5453);
@@ -326,6 +345,35 @@ def text_mask(text: str, kind: str, px: float, weight: int = 400,
     return img, img.size[0] / ss, img.size[1] / ss, xs
 
 
+def em_mask(text: str, kind: str, px: float, weight: int = 400,
+            pad: float = 22.0, ss: float = 2.0):
+    """**统一 em 框**的文字掩膜：画布高度恒定、基线钉在固定位置。
+
+    旧版（text_mask）按 ink bbox 裁画布 —— 行高随「这行有没有降部 / 标点 / 拉丁字母」
+    在 80~89px 之间浮动，而版面用的是固定行推进，于是**每一行的基线都在漂**：
+    有的行看着离上一行近、离下一行远，整列读起来一条一条不齐（§167 实测 h=81.5~88）。
+
+    改成固定 em 框后：
+      · 所有行画布尺寸相同（= 升部 + 降部 + 2×pad）→ 行距只由 pitch 决定；
+      · 基线永远落在 pad+asc 处 → 缩放/淡入/模糊都不改变基线位置。
+    返回 (L图, 宽, 高, 逐字 x, 基线 y, asc, em 框高)，单位全是设计像素。
+    """
+    fpx = max(4, int(round(px * ss)))
+    ppad = pad * ss
+    font = get_font(kind, fpx, weight)
+    asc, desc = font.getmetrics()
+    tw = float(font.getlength(text or " "))
+    w = max(1.0, tw + ppad * 2.0)
+    h = max(1.0, float(asc + desc) + ppad * 2.0)
+    img = Image.new("L", (max(1, int(round(w))), max(1, int(round(h)))), 0)
+    d = ImageDraw.Draw(img)
+    # anchor="ls" = 左基线锚点：给一个固定的基线坐标，字形自己往上往下长
+    d.text((ppad, ppad + asc), text, font=font, fill=255, anchor="ls")
+    xs = [(ppad + float(font.getlength(text[:i]))) / ss for i in range(len(text))]
+    return (img, img.size[0] / ss, img.size[1] / ss, xs,
+            (ppad + asc) / ss, asc / ss, (asc + desc) / ss)
+
+
 # ---------------- LRC ----------------
 LRC_RE = re.compile(r"\[(\d+):(\d+(?:[.:]\d+)?)\]")
 WORD_RE = re.compile(r"<(\d+):(\d+(?:[.:]\d+)?)>")
@@ -416,6 +464,14 @@ class LiveRenderer:
         self._crop_y = None
         self._clock: dict = {}          # 时间码纹理缓存（每帧都在变，不能每次新建纹理）
 
+    def _set_type(self, lang: str):
+        """取这一首的排版参数。中文 / 日文各一套（§167），不再拿日文参数套中文。"""
+        self.lang = "zh" if lang == "zh" else "ja"
+        t = TYPE[self.lang]
+        self.px = t["px"]
+        self.pitch = t["pitch"]
+        self.tr_px = t["tr_px"]
+
     # ------------------------------------------------------------------
     def prepare(self):
         j = self.job
@@ -443,10 +499,9 @@ class LiveRenderer:
         # 歌词：粗体无衬线（A 方案）。日文歌用 JP 字形，中文歌用 SC 字形，同族同设计。
         self.body_font = "sans_sc" if lang == "zh" else "sans_jp"
         self.trans_font = "sans_sc"
-        # 行高：有译文才需要 104（原文 + 译文 + 呼吸），纯原文用 80 更紧凑
-        self.LH = LH if self.trans else LH_NOTRANS
-        log("[live] %d 行歌词 · 语言 %s · 译文 %d 行 · %.2fs"
-            % (len(self.lines), lang, len(self.trans), self.duration))
+        self._set_type(lang)
+        log("[live] %d 行歌词 · 语言 %s（%gpx/行距 %g）· 译文 %d 行 · %.2fs"
+            % (len(self.lines), lang, self.px, self.pitch, len(self.trans), self.duration))
 
         # 行时长（含长间奏兜底，与旧版一致）
         for i, ln in enumerate(self.lines):
@@ -530,32 +585,49 @@ class LiveRenderer:
         字体迁移自 A 方案：**粗体无衬线**（Noto Sans / 700），日文歌走 JP 版、
         中文歌走 SC 版（同设计的一族字，字形语言一致）。译文用同族 500，
         只靠字号与字重分主次，不换字族 —— 这是「原文与译文统一风格」的落点。
+
+        几何口径（§167）：全部用 em_mask 的固定 em 框 —— 所有行画布一样高、
+        基线在固定位置；行位置在这里**一次性累加**成 tops[]，绘制时只查表，
+        不再用 `i × 行高`（那要求每行同高，一旦有的行带译文、有的不带就出现大洞）。
         """
         t0 = time.time()
         self.sprites = []
-        blur_levels = (0.0, 3.0, 6.0, 9.0, 12.0)
+        # 模糊档位：上限压到 BLUR_MAX —— 旧版 12px 会把远处的字糊成灰块，
+        # 字形边缘完全消失，看着像「字变小了/行距变紧了」，是「间距不匀」的一大来源。
+        blur_levels = (0.0, BLUR_MAX * 0.25, BLUR_MAX * 0.5, BLUR_MAX * 0.75, BLUR_MAX)
         for i, ln in enumerate(self.lines):
             sp = {"i": i, "t": ln["t"], "end": ln["end"], "words": ln["words"],
                   "xs": None, "w": 0, "h": 0, "blurs": []}
-            img, w, h, xs = text_mask(ln["text"], self.body_font, BASE_PX,
-                                      BASE_WEIGHT, pad=16, ss=2.0)
+            img, w, h, xs, base, asc, em = em_mask(
+                ln["text"], self.body_font, self.px, BASE_WEIGHT, pad=PAD_EM, ss=2.0)
             sp["w"], sp["h"], sp["xs"] = w, h, xs
+            sp["base"], sp["asc"], sp["em"] = base, asc, em
             sp["blurs"] = [self._upload(img if b <= 0.01 else
                                         img.filter(ImageFilter.GaussianBlur(b * 2.0)))
                            for b in blur_levels]
-            sp["base"] = sp["blurs"][0]
             tr = self.trans.get(round(ln["t"] * 100))
             if tr:
-                # 译文与原文**同一套字号阶梯**：5 档模糊各烘一张，绘制时按原文当前的
-                # 模糊档位取同一张 —— 这就是「同步模糊」的实现方式（不是叠加滤镜）。
-                ti, tw, th, _ = text_mask(tr, self.trans_font, TRANS_PX, TRANS_WEIGHT,
-                                          pad=12, ss=2.0)
+                # 译文与原文**同一套模糊档位**：5 档各烘一张，绘制时按原文当前的
+                # 档位取同一张 —— 这就是「同步虚化」的实现方式（不是叠加滤镜）。
+                ti, tw, th, _, tbase, tasc, tem = em_mask(
+                    tr, self.trans_font, self.tr_px, TRANS_WEIGHT, pad=PAD_TR, ss=2.0)
                 sp["tr"] = self._upload(ti)
                 sp["tr_blurs"] = [self._upload(ti if b <= 0.01 else
                                                ti.filter(ImageFilter.GaussianBlur(b * 2.0)))
                                   for b in blur_levels]
                 sp["tw"], sp["th"] = tw, th
+                sp["tr_base"], sp["tr_asc"], sp["tr_em"] = tbase, tasc, tem
             self.sprites.append(sp)
+
+        # 行位：原文 em 顶边（设计坐标，未滚动）。带译文的那一行推进多 TR_EXTRA。
+        self.tops = []
+        self.unit_h = []
+        y = 0.0
+        for sp in self.sprites:
+            self.tops.append(y)
+            adv = self.pitch + (TR_EXTRA if sp.get("tr") else 0.0)
+            self.unit_h.append(adv)
+            y += adv
         # 固定文案
         # 底栏歌名与歌词同一套粗体，整片只有一个「字体声音」
         self.tex_title = self._label(self.job.get("title") or "", self.body_font, TITLE_PX, 800, 16)
@@ -594,9 +666,13 @@ class LiveRenderer:
         return {"tex": self._upload(img), "w": img.size[0] / ss, "h": img.size[1] / ss}
 
     def _build_head(self):
-        """歌词栏刊头：一枚小字标签。与封面同族印刷语言，但只做「这一栏是什么」的说明。"""
-        head = "LYRICS / 歌詞" if self.body_font == "sans_jp" else "LYRICS / 歌词"
-        return self._label_tracked(head, "sans_sc", 15.0, 500, track=0.34, pad=6.0)
+        """歌词栏刊头：编号 + 栏目名。
+
+        `01 / LYRICS` 比「LYRICS / 歌词」多一个段落序号——右边那条刻度标尺正好
+        给出「第几段、整首多长」的量感；数字是结构信息，不是装饰字（§167）。
+        """
+        return self._label_tracked("01 / LYRICS", "sans_sc", 15.0, 500,
+                                   track=0.34, pad=6.0)
 
     # ---------------- 片头封面 ----------------
     def _fit_px(self, text, kind, weight, max_w, track=0.0):
@@ -888,11 +964,12 @@ class LiveRenderer:
         raw = idx
         if idx < 0:
             idx = 0
-        target = idx * self.LH - (FOCAL_Y - 0.0)
+        # 目标位移查 tops[]（逐行累计行位），不再用 idx × 固定行高
+        target = self.tops[idx] - FOCAL_Y
         self.scrollY += (target - self.scrollY) * min(1.0, self.dt * 5.5)
         for i, sp in enumerate(self.sprites):
             tg = 1.0 if i == raw else 0.0
-            k = 9.0 if tg > sp.get("act", 0.0) else 4.2
+            k = 11.0 if tg > sp.get("act", 0.0) else 5.0
             sp["act"] = sp.get("act", 0.0) + (tg - sp.get("act", 0.0)) * min(1.0, self.dt * k)
             if raw < 0:
                 # 开唱前：第一行先亮起来（等它开口），其余按距离压在下面。
@@ -907,8 +984,10 @@ class LiveRenderer:
                 d = i - idx
                 base = 0.20 + 0.30 * math.exp(-(d - 1) / 1.7)
             sp["bs"] = sp.get("bs", base)
-            sp["bs"] += (base - sp["bs"]) * min(1.0, self.dt * 9.0)
-            bt = 0.0 if i == raw else (0.0 if i < idx else min(12.0, 3.0 + 3.0 * max(0, abs(i - idx) - 1)))
+            sp["bs"] += (base - sp["bs"]) * min(1.0, self.dt * 11.0)
+            # 景深梯度：当前行 0；已唱行也回到 0（读过的句子该是清楚的灰）；
+            # 未唱行按距离 1.6→BLUR_MAX 递增 —— 上限压到 6.4，远景只是「软」不是「糊」。
+            bt = 0.0 if i <= idx else min(BLUR_MAX, 1.4 + 1.4 * (i - idx - 1))
             sp["bl"] = sp.get("bl", bt)
             sp["bl"] += (bt - sp["bl"]) * min(1.0, self.dt * (12.0 if i == raw else 5.5))
         return raw
@@ -931,11 +1010,11 @@ class LiveRenderer:
             T1 = words[j + 1] if j + 1 < n and words[j + 1] is not None else sp["end"]
             f = 0.0 if T1 <= T0 else max(0.0, min(1.0, (t - T0) / (T1 - T0)))
             x0 = xs[j]
-            x1 = xs[j + 1] if j + 1 < n else xs[j] + BASE_PX * 0.6
+            x1 = xs[j + 1] if j + 1 < n else xs[j] + self.px * 0.6
             return x0 + (x1 - x0) * f
         s, e = sp["t"], sp["end"]
         f = 0.0 if e <= s else max(0.0, min(1.0, (t - s) / (e - s)))
-        return xs[0] + (xs[-1] + BASE_PX * 0.6 - xs[0]) * f
+        return xs[0] + (xs[-1] + self.px * 0.6 - xs[0]) * f
 
     # ------------------------------------------------------------------
     def _quad(self, name, x, y, w, h):
@@ -1034,7 +1113,7 @@ class LiveRenderer:
         p["u_uv"].value = 1
         p["u_crop"].value = (self._crop_x / SW, self._crop_y / SH,
                              crop_w / SW, crop_h / SH)
-        p["u_fade"].value = (0.58, 1.0, 0.74, 0.98)
+        p["u_fade"].value = (0.50, 1.0, 0.74, 0.98)
         self.tex_y.use(0)
         self.tex_uv.use(1)
         self._quad("vid", PANEL_X, 0, PANEL_W, SH)
@@ -1083,56 +1162,102 @@ class LiveRenderer:
         self._draw_img(self.tex_cover_ty, -(SW * (s2 - 1.0)) * 0.5,
                        -(SH * (s2 - 1.0)) * 0.5 + dy, SW * s2, SH * s2, a)
 
+    def _pulse(self, sp, t):
+        """「这一句唱到第几个字」的小数部分（0~1）。只用来驱动刻度律动。"""
+        n = max(1, len(sp["xs"]))
+        s, e = sp["t"], sp["end"]
+        if e <= s:
+            return 0.0
+        f = (t - s) / (e - s) * n
+        return f - math.floor(f)
+
+    def _draw_ruler(self, rows, idx, t):
+        """右缘「段落尺」：一条发丝竖线 + 每行一根短刻度 + 当前行一根加长的活刻度。
+
+        为什么不是装饰：竖线 = 视口高度，每根刻度 = 一行歌词，加长那根 = 当前行，
+        它随滚动一起走 → 「唱到整首的哪儿、这一段还剩几行」一眼可读。
+        全部压在 alpha 0.14 以下，只有当前行到 0.44，绝不跟字抢注意力。
+        """
+        col = (INK[0], INK[1], INK[2])
+        rx = LYR_X + LYR_W + 14.0
+        self.p_sol["u_color"].value = col + (0.060,)
+        self._quad("sol", rx, LYR_TOP + 6.0, 1.2, LYR_BOT - LYR_TOP - 12.0)
+        prev_y = None
+        for (i, sp, ytop, alpha, a, bl, edge) in rows:
+            cy = ytop + sp["em"] * 0.5
+            # 行间半格短刻度：让这条线读起来像「尺」，不像几根孤零零的杂线
+            if prev_y is not None:
+                my = (prev_y + cy) * 0.5
+                self.p_sol["u_color"].value = col + (0.075 * edge,)
+                self._quad("sol", rx, my - 0.6, 3.0, 1.2)
+            prev_y = cy
+            act = 1.0 if i == idx else 0.0
+            # 当前行的刻度长度随「这一句唱到第几个字」脉动 —— 律动由演唱进度驱动，
+            # 不是随机呼吸；所以瞥一眼刻度就知道这句还剩多少（§167 的「律动微标」）。
+            pulse = (1.0 - abs(2.0 * self._pulse(sp, t) - 1.0)) if act else 0.0
+            ln = 7.0 + (9.0 + 4.0 * pulse) * act
+            al = (0.16 + 0.30 * act) * edge
+            self.p_sol["u_color"].value = col + (al,)
+            self._quad("sol", rx, cy - 0.7, ln, 1.4)
+
     def _draw_lyrics(self, t, idx):
         """歌词绘制：A 方案的粗体 + Apple Music 滚动，重新排版到右侧竖栏。
 
-        版式只有三件事：**字**（粗体、大字号、紧行距）、**色**（墨色跟着画面色相走）、
-        **光**（背景里那团焦点柔光）。没有任何框线、圆环、点阵或空心大字 ——
-        空间感来自字号与留白，不来自装饰。
+        版式只有三件事：**字**、**色**（墨色跟着画面色相走）、**光**（焦点柔光）。
+        几何一律查 tops[]（逐行累计行位），行距只由 pitch 决定，与「这一行带不带
+        译文」「当前行放大了多少」都无关 —— 所以整列在任何时刻都是等距的（§167）。
         """
         fade = LYR_FADE
         rows = []
         for i, sp in enumerate(self.sprites):
-            ytop = i * self.LH - self.scrollY
-            if ytop > LYR_BOT + self.LH or ytop + self.LH < LYR_TOP - self.LH:
+            ytop = self.tops[i] - self.scrollY
+            uh = self.unit_h[i]
+            if ytop > LYR_BOT + uh or ytop + uh < LYR_TOP - uh:
                 continue
             a = sp.get("act", 0.0)
             bs = sp.get("bs", 0.0)
             bl = sp.get("bl", 0.0)
             # 视口上下沿淡出：顶边收得急（不让字溢出到画面上部），底边留得缓。
             edge = min(_sstep(ytop, LYR_TOP - 8.0, LYR_TOP + 86.0),
-                       _sstep(ytop + self.LH, LYR_BOT + 22.0, LYR_BOT - 112.0))
+                       _sstep(ytop + uh, LYR_BOT + 22.0, LYR_BOT - 112.0))
             edge = max(0.0, min(1.0, edge))
             alpha = (bs + (1.0 - bs) * a) * edge
             if alpha < 0.012:
                 continue
             rows.append((i, sp, ytop, alpha, a, bl, edge))
 
-        # ---- 当前行指针：一枚浅色短横条。
-        # 从竖条改成横条是刻意的：竖条是「高亮」，会和歌词抢注意力；横条只是一撇
-        # 视线引导，颜色取墨白不走品牌粉，alpha 压在 0.5 以下 —— 有它知道唱到哪儿，
-        # 没它也不觉得少东西。位置钉在左缘淡出窗口之外，长行横移永远扫不到（§165.4）。
-        # 刊头：LYRICS / 歌詞，跟歌词左缘对齐，只做「这一栏是什么」的说明。
+        # ---- 刊头：01 / LYRICS，与歌词左缘对齐
         if getattr(self, "tex_head", None):
             s = self.tex_head
             self._draw_tex(s, LYR_X, 62.0, s["w"], s["h"],
                            (INK[0], INK[1], INK[2], 0.40))
 
+        # ---- 右缘刻度尺
+        self._draw_ruler(rows, idx, t)
+
+        # ---- 当前行指针：一枚浅色短横条。
+        # 从竖条改成横条是刻意的：竖条是「高亮」，会和歌词抢注意力；横条只是一撇
+        # 视线引导，颜色取墨白不走品牌粉，alpha 压在 0.5 以下。**位置整体右移到
+        # LYR_X−36（1066），完全落在歌词安全区内**，不再压到左边的实况画面（§167）。
         for (i, sp, ytop, alpha, a, bl, edge) in rows:
             if i != idx:
                 continue
+            cy = ytop + sp["asc"] - self.px * 0.36
             self.p_sol["u_color"].value = (INK[0], INK[1], INK[2], MARK_ALPHA * edge)
-            self._quad("sol", LYR_MARK_X, ytop + sp["h"] * 0.50, LYR_MARK_W, 2.6)
+            self._quad("sol", LYR_MARK_X, cy - LYR_MARK_H * 0.5, LYR_MARK_W, LYR_MARK_H)
 
         for (i, sp, ytop, alpha, a, bl, edge) in rows:
-            # 聚焦放大 1.16×：以**原文底边**为锚向上生长 —— 译文位置不动，
-            # 活动行只是「往上顶出来一点」，不会把下面那行挤跑。
-            sc = 1.0 + 0.26 * a
-            w = sp["w"] * sc
+            # 聚焦放大：围绕 **em 框中心** 对称缩放 —— 上下各让出一半，相邻行的缝
+            # 左右对称地缩一点点。旧版是「底边锚、只向上长」，把上方的缝吃掉一半
+            # 而下方不动，整列看着忽紧忽松，那正是「间距不均匀」的主因（§167）。
+            # 再叠一层 ±0.6% 的「音节律动」：每唱到一个字轻微顶一下，幅度小到不动行距。
+            sc = 1.0 + (SCALE_ACT + 0.006 * self._pulse(sp, t)) * a
+            iw = (sp["w"] - PAD_EM * 2.0) * sc
             ox = 0.0
-            if i == idx and w > LYR_W:
+            if i == idx and iw > LYR_W:
+                # 超宽行：按演唱进度横移，已唱的字滚到左侧淡出窗外
                 fw = self._fill_px(sp, t) * sc
-                want = max(0.0, min(w - LYR_W, fw - LYR_W * 0.42))
+                want = max(0.0, min(iw - LYR_W, fw - PAD_EM * sc - LYR_W * 0.42))
                 cur = sp.get("oxs", 0.0)
                 cur += (want - cur) * min(1.0, self.dt * 3.2)
                 sp["oxs"] = cur
@@ -1144,38 +1269,42 @@ class LiveRenderer:
                 ox = cur
 
             # 模糊档位（量化到 5 档，与预烘一致）；活动行恒为 0 档（对焦）
-            lvl = 0 if bl < 1.5 else min(4, int(round(bl / 3.0)))
+            lvl = 0 if bl < BLUR_MAX * 0.18 else min(4, int(round(bl / (BLUR_MAX * 0.25))))
             tex = sp["blurs"][lvl]
-            x = LYR_X - ox + 3.0 * a
-            y = ytop + (1.0 - sc) * sp["h"]
+            x = LYR_X - PAD_EM * sc - ox + 3.0 * a
+            y = ytop + sp["em"] * 0.5 - sp["h"] * sc * 0.5
 
             # 超宽行才开右缘淡出：正常行右端没有顶到列框，淡出会白白削掉尾部
-            fr = LYR_FADE_R if (w + x - LYR_X) > LYR_W else None
+            fr = LYR_FADE_R if (LYR_X + iw - ox) > LYR_W else None
 
             if i == idx:
                 # 活动行：**单遍**绘制，未唱部分用 u_fill.z 压暗。
-                # 旧版画两遍（薄底 + 已唱），两层 SRC_ALPHA 叠加会把左缘淡入算成
-                # 1−(1−a)²，淡出窗口看着只有一半宽 —— 现在一遍解决，也省一次填充。
+                # 两遍绘制在 SRC_ALPHA 下等于 1−(1−a)²，淡出会被算亮一倍（§166）。
                 fpx = self._fill_px(sp, t) * sc
-                self._draw_tex({"tex": tex}, x, y, w, sp["h"] * sc,
+                self._draw_tex({"tex": tex}, x, y, sp["w"] * sc, sp["h"] * sc,
                                (INK[0], INK[1], INK[2], alpha),
                                fill=(fpx, 28.0, 0.42), fadex=fade, fader=fr)
             else:
-                self._draw_tex({"tex": tex}, x, y, w, sp["h"] * sc,
+                self._draw_tex({"tex": tex}, x, y, sp["w"] * sc, sp["h"] * sc,
                                (INK[0], INK[1], INK[2], alpha), fadex=fade, fader=fr)
 
             # 译文：与原文同属一个视觉单元 —— 同一个 act / bs / edge / 模糊档位，
-            # 同一族字体、同一套墨色（色相偏移一致），只是字号小一档、字重轻一档。
+            # 同一族字体、同一套墨色，只是字号小一档、字重轻一档。
+            # 位置钉在「原文基线 + TR_DY」，所以永远是「原文在上、译文紧跟在下」。
             if sp.get("tr"):
-                tsc = 1.0 + 0.06 * a
+                tsc = 1.0 + 0.05 * a
                 ta = alpha * TRANS_K
-                ty = ytop + sp["h"] - 20.0          # 贴着原文底边（含 sprite 内边距）
+                tbase = ytop + sp["asc"] + TR_DY
+                ty = tbase - sp["tr_base"] * tsc
+                tx = LYR_X - PAD_TR * tsc + 1.0
                 tb = sp.get("tr_blurs")
                 ttex = tb[lvl] if tb else sp["tr"]
                 tr_w = sp["tw"] * tsc
-                self._draw_tex({"tex": ttex}, x + 1.0, ty, tr_w, sp["th"] * tsc,
+                self._draw_tex({"tex": ttex}, tx, ty, tr_w, sp["th"] * tsc,
                                (INK[0], INK[1], INK[2], ta), fadex=fade,
-                               fader=(LYR_FADE_R if (x + 1.0 + tr_w - LYR_X) > LYR_W else None))
+                               fader=(LYR_FADE_R
+                                      if (LYR_X + tr_w - PAD_TR * 2.0 * tsc + 1.0) > LYR_W
+                                      else None))
 
     def _draw_footer(self, t):
         # 歌名
@@ -1239,7 +1368,7 @@ class LiveRenderer:
         # 歌词：粗体无衬线（A 方案）。日文歌用 JP 字形，中文歌用 SC 字形，同族同设计。
         self.body_font = "sans_sc" if lang == "zh" else "sans_jp"
         self.trans_font = "sans_sc"
-        self.LH = LH if self.trans else LH_NOTRANS
+        self._set_type(lang)
         for i, ln in enumerate(self.lines):
             nxt = self.lines[i + 1]["t"] if i + 1 < len(self.lines) else self.duration
             est = 0.42 * len(ln["text"]) + 0.9
@@ -1331,7 +1460,7 @@ class LiveRenderer:
         p["u_uv"].value = 1
         p["u_crop"].value = (self._crop_x / SW, self._crop_y / SH,
                              crop_w / SW, crop_h / SH)
-        p["u_fade"].value = (0.58, 1.0, 0.74, 0.98)
+        p["u_fade"].value = (0.50, 1.0, 0.74, 0.98)
         self.tex_y.use(0)
         self.tex_uv.use(1)
         self._quad("vid", PANEL_X, 0, PANEL_W, SH)
