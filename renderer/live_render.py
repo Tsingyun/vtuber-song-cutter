@@ -50,6 +50,10 @@ LYR_MARK_X = LYR_X - 36.0
 LYR_MARK_W = 26.0
 LYR_MARK_H = 3.0
 MARK_ALPHA = 0.46                   # 横条不透明度：它是「指针」不是高亮，压到 0.5 以下
+# 超宽行向左滚动时横条渐隐（§168）：文字左缘从 LYR_X 一路左移，会压过 1066~1092 的横条。
+# 滚动 ≤ 8px 时横条照旧（短句永不触发）；滚到 40px 时完全透明 —— 此时文字左缘已到
+# LYR_X−40，整条横条都被字盖住，再留着就只是两道叠在一起的横线。
+MARK_ROLL_FADE = (8.0, 40.0)
 LYR_W = 722.0                       # 列宽：LYR_X + 722 = 1824 = 底栏时间码右对齐线
 LYR_FADE_R = (LYR_X + LYR_W - 68.0, LYR_X + LYR_W)   # 右缘软淡出（只对「宽于列宽」的行启用）：
                                     # 超宽行滚到尾时右端会顶到列框，不淡就是硬切半个字（§166.5）
@@ -1162,17 +1166,8 @@ class LiveRenderer:
         self._draw_img(self.tex_cover_ty, -(SW * (s2 - 1.0)) * 0.5,
                        -(SH * (s2 - 1.0)) * 0.5 + dy, SW * s2, SH * s2, a)
 
-    def _pulse(self, sp, t):
-        """「这一句唱到第几个字」的小数部分（0~1）。只用来驱动刻度律动。"""
-        n = max(1, len(sp["xs"]))
-        s, e = sp["t"], sp["end"]
-        if e <= s:
-            return 0.0
-        f = (t - s) / (e - s) * n
-        return f - math.floor(f)
-
     def _draw_ruler(self, rows, idx, t):
-        """右缘「段落尺」：一条发丝竖线 + 每行一根短刻度 + 当前行一根加长的活刻度。
+        """右缘「段落尺」：一条发丝竖线 + 每行一根短刻度 + 当前行一根加长的刻度。
 
         为什么不是装饰：竖线 = 视口高度，每根刻度 = 一行歌词，加长那根 = 当前行，
         它随滚动一起走 → 「唱到整首的哪儿、这一段还剩几行」一眼可读。
@@ -1192,10 +1187,9 @@ class LiveRenderer:
                 self._quad("sol", rx, my - 0.6, 3.0, 1.2)
             prev_y = cy
             act = 1.0 if i == idx else 0.0
-            # 当前行的刻度长度随「这一句唱到第几个字」脉动 —— 律动由演唱进度驱动，
-            # 不是随机呼吸；所以瞥一眼刻度就知道这句还剩多少（§167 的「律动微标」）。
-            pulse = (1.0 - abs(2.0 * self._pulse(sp, t) - 1.0)) if act else 0.0
-            ln = 7.0 + (9.0 + 4.0 * pulse) * act
+            # 当前行刻度固定 16px（不再随演唱进度脉动）：脉动在 60fps 下读作「刻度
+            # 在抖」，而它本来只承担「哪一行」的信息，长度已经够了（§168）。
+            ln = 7.0 + 9.0 * act
             al = (0.16 + 0.30 * act) * edge
             self.p_sol["u_color"].value = col + (al,)
             self._quad("sol", rx, cy - 0.7, ln, 1.4)
@@ -1242,16 +1236,25 @@ class LiveRenderer:
         for (i, sp, ytop, alpha, a, bl, edge) in rows:
             if i != idx:
                 continue
+            # 超宽行开始向左滚动时，文字会从右侧一点点压上这条横条 —— 让它随滚动量
+            # 平滑隐去，不做「闪一下就没了」的硬切。用上一帧的 oxs（1 帧 = 16ms，
+            # 且 oxs 本身是 ~0.3s 时间常数的平滑逼近，肉眼不可见）。
+            roll = abs(sp.get("oxs", 0.0))
+            mk = 1.0 - _sstep(roll, MARK_ROLL_FADE[0], MARK_ROLL_FADE[1])
+            if mk <= 0.004:
+                continue
             cy = ytop + sp["asc"] - self.px * 0.36
-            self.p_sol["u_color"].value = (INK[0], INK[1], INK[2], MARK_ALPHA * edge)
+            self.p_sol["u_color"].value = (INK[0], INK[1], INK[2],
+                                           MARK_ALPHA * edge * mk)
             self._quad("sol", LYR_MARK_X, cy - LYR_MARK_H * 0.5, LYR_MARK_W, LYR_MARK_H)
 
         for (i, sp, ytop, alpha, a, bl, edge) in rows:
             # 聚焦放大：围绕 **em 框中心** 对称缩放 —— 上下各让出一半，相邻行的缝
             # 左右对称地缩一点点。旧版是「底边锚、只向上长」，把上方的缝吃掉一半
             # 而下方不动，整列看着忽紧忽松，那正是「间距不均匀」的主因（§167）。
-            # 再叠一层 ±0.6% 的「音节律动」：每唱到一个字轻微顶一下，幅度小到不动行距。
-            sc = 1.0 + (SCALE_ACT + 0.006 * self._pulse(sp, t)) * a
+            # 不再叠音节律动：那 0.6% 的逐字顶动会在卡拉 OK 填充时才看得出来，
+            # 读作「歌词在跳」，与「安静的阅读」相冲（§168）。
+            sc = 1.0 + SCALE_ACT * a
             iw = (sp["w"] - PAD_EM * 2.0) * sc
             ox = 0.0
             if i == idx and iw > LYR_W:
