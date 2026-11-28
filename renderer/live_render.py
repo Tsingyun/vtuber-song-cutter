@@ -452,6 +452,14 @@ class LiveRenderer:
         # 面部轨迹三处既有口径一行都不用改。
         self.cover_sec = float(job.get("cover_sec") or 0.0)
         self.cover_frames = int(round(self.cover_sec * self.fps))
+        # 封面**视觉**延长到「音轨真正出声」那一帧。音轨前导静音 head_pad 秒 +
+        # 混流 adelay=cover_sec → 出声点 = cover_sec + head_pad（实测成片 4.0s）。
+        # 旧版封面只画到 cover_frames(3.0s)，随后进入 head_pad 冻结期：画面定格、
+        # 声音未起，成片 3.0~4.0s 是一段死寂停顿。把封面盖到出声点即可顺滑衔接。
+        # ⚠ 时间轴基准 cover_frames 绝不可改 —— t=(i-cover_frames)*dt 的口径一改，
+        #   歌词整体晚 head_pad 秒，已验收的轴全废。这里只延长「画封面」的帧数。
+        self.cover_hold_frames = self.cover_frames + int(round(self.head_pad * self.fps))
+        self.cover_hold_sec = self.cover_hold_frames / float(self.fps)
         self.duration = float(job.get("duration") or 0.0) + self.head_pad
         self.cut_start = float(job.get("cutStart") or 0.0)
         self.src = job.get("source") or ""
@@ -1053,7 +1061,7 @@ class LiveRenderer:
         # 片头封面：前 cover_frames 帧是独立画面，不读解码管道、不动歌词状态机。
         # 用「帧序号整体后移」而不是给时间加偏移，是为了让歌词轴 / head_pad /
         # 面部轨迹三处既有口径一行都不用改（偏移量只在这里出现一次）。
-        if self.cover_frames and i < self.cover_frames:
+        if self.cover_frames and i < self.cover_hold_frames:
             self._draw_cover(i)
             self._emit()
             return
@@ -1130,8 +1138,10 @@ class LiveRenderer:
 
         # 封面 → 正片：封面末尾淡黑收尾，正片头 0.28s 再从黑里「浮」出来。
         # 两边各自淡，中间留一帧纯黑，转场才不像硬切（实测直接硬切有一下"跳"）。
+        # ⚠ 基准必须用「封面视觉结束」那一帧，不能再用 t：封面已延长 head_pad 秒，
+        #   正片第一帧的 t 已是 head_pad（≈1.0），用 t/0.28 会跳过淡入直接全亮。
         if self.cover_frames:
-            k = t / 0.28
+            k = (i - self.cover_hold_frames) * self.dt / 0.28
             if k < 1.0:
                 self.p_sol["u_color"].value = (0.0, 0.0, 0.0, 1.0 - _ease(k))
                 self._quad("sol", 0, 0, SW, SH)
@@ -1154,9 +1164,9 @@ class LiveRenderer:
         # 封面**第一帧就是满亮**（不做淡入）：它是整支片子给观众看的第一眼，
         # 淡入会让第 0 帧变成纯黑 —— 缩略图/预览全都拿不到封面。
         # 收尾 0.60s 平滑落到黑，再接正片头的 0.28s 淡入，中间一两帧纯黑即"短暂黑场"。
-        s = max(0.0, min(1.0, (self.cover_sec - t) / 0.60))
+        s = max(0.0, min(1.0, (self.cover_hold_sec - t) / 0.60))
         a = s * s * (3.0 - 2.0 * s)
-        p = i / max(1, self.cover_frames - 1)
+        p = i / max(1, self.cover_hold_frames - 1)
         # 两层用不同速率推近（底 3.0%、字 1.6%），产生轻微视差 → 不是一张贴在镜头前的图
         s1 = 1.0 + 0.030 * p
         self._draw_img(self.tex_cover_bg, -(SW * (s1 - 1.0)) * 0.5, -(SH * (s1 - 1.0)) * 0.5,
@@ -1404,7 +1414,7 @@ class LiveRenderer:
 
     def render_still_frame(self, i):
         self.frame_no = i
-        if self.cover_frames and i < self.cover_frames:
+        if self.cover_frames and i < self.cover_hold_frames:
             self._draw_cover(i)
             return
         t = (i - self.cover_frames) * self.dt
@@ -1434,6 +1444,13 @@ class LiveRenderer:
         self._draw_video(t)
         self._draw_lyrics(t, idx)
         self._draw_footer(t)
+        # 与 render_frame 保持一致：正片头 0.28s 从黑浮出。静帧路径原本没有这段，
+        # 导致「封面淡出→正片」的衔接在静帧里看是硬切，误导调试（§170）。
+        if self.cover_frames:
+            k = (i - self.cover_hold_frames) * self.dt / 0.28
+            if k < 1.0:
+                self.p_sol["u_color"].value = (0.0, 0.0, 0.0, 1.0 - _ease(k))
+                self._quad("sol", 0, 0, SW, SH)
 
     def _load_still_source(self, t):
         ff = os.environ.get("FFMPEG_BIN") or "ffmpeg"
