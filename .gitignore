@@ -58,7 +58,7 @@ _tmp_refine/
 _tmpwav/
 _chk/
 # 每次歌切验收的临时截图与日志（ repo 根，形如 _chk1128/、_chk1128_render.log）
-_chk*/
+_chk*
 _tmpctc/
 
 # ---- 每日检测报告（含本机绝对路径，属于运行时产物）----
