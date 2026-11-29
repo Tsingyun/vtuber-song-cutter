@@ -132,6 +132,86 @@ def _slide_sim(long_c, seg_c):
     return (acc / max(1, seg_c.shape[0])).astype(np.float32)
 
 
+# ================================================================ 前奏回溯
+INTRO_EXTRA_MAX = 30.0    # 锚点之前最多回看多少秒找「多出来的前奏」
+QUIET_DB = -58.0          # 「断流/静音」判据（低于它才算真的没声音）
+SOUND_DB = -52.0          # 之后必须稳定高于它，才算「伴奏起来了」
+INTRO_MIN_EXTRA = 0.30    # 额外前奏短于这个就当没有（避免把起音前的气口当前奏）
+
+
+def _bands_db_lo(y, sr=SR, blk=0.05):
+    """逐块返回 (dB, 200Hz 以下能量占比)。
+
+    低频占比是区分「伴奏」与「她说话」的廉价判据：说话 95% 在 200~2k，
+    伴奏的贝斯/底鼓 95% 在 200Hz 以下（RULES §156 同口径）。
+    """
+    h = max(1, int(blk * sr))
+    n = len(y) // h
+    db = np.empty(n, dtype=np.float32)
+    lo = np.empty(n, dtype=np.float32)
+    win = np.hanning(h)
+    for i in range(n):
+        seg = y[i * h:(i + 1) * h]
+        rms = float(np.sqrt(np.mean(seg ** 2)))
+        db[i] = 20 * np.log10(rms) if rms > 0 else -200.0
+        sp = np.abs(np.fft.rfft(seg * win)) ** 2
+        f = np.fft.rfftfreq(h, 1.0 / sr)
+        tot = float(sp.sum()) + 1e-20
+        lo[i] = float(sp[f < 200].sum()) / tot
+    return db, lo
+
+
+def find_intro_head(ffmpeg, src, anchor_abs, max_back=INTRO_EXTRA_MAX, sr=SR):
+    """在「歌曲零点」之前找回被切掉的伴奏前奏。
+
+    背景（2026-11-29《さよならミッドナイト》实测，第三次返工）：
+      她唱的是**伴奏版**，前奏比原唱版多 6.4s。chroma 全曲对齐把零点锚在
+      「主歌进入」处（那里相似度峰值最高），多出来的前奏全在锚点之前，
+      于是切点落在锚点上 → 成片一上来就唱，前奏整段丢失。
+
+    这里从锚点向回找「近静音 → 持续有声」的边界，取**最靠后**（离锚点最近）
+    的那个，并用低频占比确认那段是伴奏而不是她在说话。
+
+    返回 (t_head, info)；找不到返回 (None, info)。
+    """
+    info = {}
+    try:
+        a0 = max(0.0, anchor_abs - max_back)
+        need = anchor_abs - a0 + 1.0
+        y = _ffmpeg_audio(ffmpeg, src, a0, need, sr)
+        if len(y) < sr * 1.5:
+            info["reason"] = "回溯窗口过短"
+            return None, info
+        db, lo = _bands_db_lo(y, sr, 0.05)
+        ia = min(int(round((anchor_abs - a0) / 0.05)), db.size - 1)
+        quiet_n, sustain_n = 7, 24          # 0.35s 静音 / 1.2s 持续有声
+        head = None
+        for j in range(quiet_n + 1, ia):
+            if float(np.median(db[j - quiet_n:j])) > QUIET_DB:
+                continue
+            post = db[j:j + sustain_n]
+            if post.size < int(sustain_n * 0.6):
+                continue
+            if float(np.percentile(post, 25)) < SOUND_DB:
+                continue
+            head = j                       # 保留最靠后的一个
+        if head is None:
+            info["reason"] = "锚点前无「静音→持续有声」边界"
+            return None, info
+        seg_lo = lo[head:ia]
+        frac = float(np.mean(seg_lo > 0.5)) if seg_lo.size else 0.0
+        info["lo_frac"] = round(frac, 3)
+        if frac < 0.55:
+            info["reason"] = "锚点前是说话段（低频占比 %.2f），不当前奏" % frac
+            return None, info
+        t_head = a0 + head * 0.05
+        info["extra"] = round(anchor_abs - t_head, 3)
+        return t_head, info
+    except Exception as e:
+        info["reason"] = str(e)[:120]
+        return None, info
+
+
 # ================================================================ 主流程
 def detect(ffmpeg, src, ref_path, rough_start, song_dur=None,
            back=40.0, fwd=60.0, log=print):
@@ -269,7 +349,19 @@ def detect(ffmpeg, src, ref_path, rough_start, song_dur=None,
                 coarse = t_rise
 
         out["intro_abs"] = round(coarse, 3)
-        out["cut_start"] = round(max(0.0, coarse - INTRO_LEAD), 3)
+        # ④ 前奏回溯：choroma 锚点 = 「原曲有声起点」，但伴奏版前奏可能更长。
+        #    锚点之前若有「静音/断流 → 持续伴奏」，那段就是被切掉的前奏。
+        t_head, hinfo = find_intro_head(ffmpeg, src, coarse)
+        if t_head is not None and (coarse - t_head) >= INTRO_MIN_EXTRA:
+            out["intro_head"] = round(t_head, 3)
+            out["extra_intro"] = round(coarse - t_head, 3)
+            out["lo_frac"] = hinfo.get("lo_frac")
+            cut = t_head
+        else:
+            if hinfo.get("reason"):
+                out["notes"].append("前奏回溯: " + hinfo["reason"])
+            cut = coarse
+        out["cut_start"] = round(max(0.0, cut - INTRO_LEAD), 3)
         out["ok"] = True
         return out
     except Exception as e:
@@ -362,42 +454,73 @@ def refine_axis(ffmpeg, src, ref_path, axis_text, cut_start, intro_abs, rot=0,
     Cl = chroma(live)
 
     devs, sims = {}, {}
-    for i in idx:
+
+    def _measure(i, slen, win):
         t_vid = rows[i][0]
         a = max(0.0, t_vid - base)
-        seg = np.roll(Cr[int(a * SR / HOP):int((a + seg_len) * SR / HOP)], rot, axis=1)
+        seg = np.roll(Cr[int(a * SR / HOP):int((a + slen) * SR / HOP)], rot, axis=1)
         if seg.shape[0] < 6:
-            continue
-        lo = int(max(0.0, t_vid - window) * SR / HOP)
-        hi = int((t_vid + window) * SR / HOP)
+            return None, 0.0
+        lo = int(max(0.0, t_vid - win) * SR / HOP)
+        hi = int((t_vid + win) * SR / HOP)
         lim = max(0, Cl.shape[0] - seg.shape[0])
         lo, hi = max(0, min(lo, lim)), max(0, min(hi, lim))
         if hi <= lo:
-            continue
+            return None, 0.0
         s = _slide_sim(Cl[lo:hi + seg.shape[0] - 1], seg)
-        if s.size == 0:
-            continue
+        if not s.size:
+            return None, 0.0
         k = int(np.argmax(s))
-        devs[i] = (lo + k) * HOP / float(SR) - t_vid
-        sims[i] = float(s[k])
+        return (lo + k) * HOP / float(SR) - t_vid, float(s[k])
 
-    # 连续一致的「大偏移」段 → 采信
-    steps, run = [], []
     for i in idx:
-        d = devs.get(i)
-        if d is not None and sims.get(i, 0.0) >= min_sim and abs(d) > gate:
-            if run and abs(d - devs[run[-1]]) <= tol:
-                run.append(i)
+        d, sv = _measure(i, seg_len, window)
+        if d is not None:
+            devs[i] = d
+            sims[i] = sv
+
+    def _group():
+        steps, run = [], []
+        for i in idx:
+            d = devs.get(i)
+            if d is not None and sims.get(i, 0.0) >= min_sim and abs(d) > gate:
+                if run and abs(d - devs[run[-1]]) <= tol:
+                    run.append(i)
+                else:
+                    if len(run) >= 2:
+                        steps.append((run[0], run[-1],
+                                      float(np.median([devs[j] for j in run]))))
+                    run = [i]
             else:
                 if len(run) >= 2:
-                    steps.append((run[0], run[-1], float(np.median([devs[j] for j in run]))))
-                run = [i]
-        else:
-            if len(run) >= 2:
-                steps.append((run[0], run[-1], float(np.median([devs[j] for j in run]))))
-            run = []
-    if len(run) >= 2:
-        steps.append((run[0], run[-1], float(np.median([devs[j] for j in run]))))
+                    steps.append((run[0], run[-1],
+                                  float(np.median([devs[j] for j in run]))))
+                run = []
+        if len(run) >= 2:
+            steps.append((run[0], run[-1], float(np.median([devs[j] for j in run]))))
+        return steps
+
+    steps = _group()
+    # 二次测量：有「大偏移」却没形成一致段的行 —— 短片段在重复句上配到了另一遍。
+    # 换成接近两倍的参考片段（序列更唯一）重测，才能把「真跳段」和「打滑」分开。
+    covered = set()
+    for (a, b, _v) in steps:
+        covered.update(i for i in idx if a <= i <= b)
+    unresolved = [i for i in idx
+                  if i not in covered and devs.get(i) is not None
+                  and abs(devs[i]) > gate]
+    if unresolved and len(unresolved) <= max(6, len(idx) // 4):
+        improved = 0
+        for i in unresolved:
+            d, sv = _measure(i, seg_len * 1.9, window * 1.6)
+            if d is None or sv < min_sim:
+                continue
+            if abs(d) < gate or abs(d - devs[i]) > 0.3:
+                devs[i] = d
+                sims[i] = sv
+                improved += 1
+        if improved:
+            steps = _group()
 
     offs = {i: 0.0 for i in idx}
     for (a, b, v) in steps:
