@@ -92,6 +92,11 @@ CLOCK_PX = 25.0
 INK = (242 / 255.0, 236 / 255.0, 230 / 255.0)
 ACCENT = (232 / 255.0, 164 / 255.0, 182 / 255.0)
 BG = (6 / 255.0, 6 / 255.0, 8 / 255.0)
+# 封面 → 正片的交接亮度。两端都停在这一档，转场才不会撞出纯黑帧：
+# 封面末尾淡到 COVER_OUT_ALPHA，正片第一帧叠黑 (1−COVER_OUT_ALPHA)，两边亮度相等（§172）。
+COVER_OUT_ALPHA = 0.30
+COVER_OUT_SEC = 0.45       # 封面收尾淡出时长
+COVER_IN_SEC = 0.25        # 正片起手淡入时长
 
 FSRC = {
     "serif_jp": ["official_pv/engine/fonts/NotoSerifJP_wght_.ttf",
@@ -452,13 +457,13 @@ class LiveRenderer:
         # 面部轨迹三处既有口径一行都不用改。
         self.cover_sec = float(job.get("cover_sec") or 0.0)
         self.cover_frames = int(round(self.cover_sec * self.fps))
-        # 封面**视觉**延长到「音轨真正出声」那一帧。音轨前导静音 head_pad 秒 +
-        # 混流 adelay=cover_sec → 出声点 = cover_sec + head_pad（实测成片 4.0s）。
-        # 旧版封面只画到 cover_frames(3.0s)，随后进入 head_pad 冻结期：画面定格、
-        # 声音未起，成片 3.0~4.0s 是一段死寂停顿。把封面盖到出声点即可顺滑衔接。
-        # ⚠ 时间轴基准 cover_frames 绝不可改 —— t=(i-cover_frames)*dt 的口径一改，
-        #   歌词整体晚 head_pad 秒，已验收的轴全废。这里只延长「画封面」的帧数。
-        self.cover_hold_frames = self.cover_frames + int(round(self.head_pad * self.fps))
+        # 封面**严格**只画 cover_sec 秒（默认 3.0s）。第 cover_frames 帧就是正片第一帧，
+        # 与音轨出声点重合（混流 adelay=cover_sec，head_pad=0 时出声点正是 cover_sec）。
+        #
+        # 曾经这里写成 cover_frames + head_pad*fps「把封面盖到出声点」——那是拿画面去
+        # 补 head_pad 的坑：封面被拉长 1 秒，观众看到的是「该切了还没切」（§172）。
+        # 正确做法是把 head_pad 本身消灭（SONGCUT_HEAD_PAD=0），而不是延长封面。
+        self.cover_hold_frames = self.cover_frames
         self.cover_hold_sec = self.cover_hold_frames / float(self.fps)
         self.duration = float(job.get("duration") or 0.0) + self.head_pad
         self.cut_start = float(job.get("cutStart") or 0.0)
@@ -1056,6 +1061,21 @@ class LiveRenderer:
         p["u_size"].value = (w, h)
         self._quad("txt", x, y, w, h)
 
+    def _tex_shadowed(self, tex_info, x, y, w, h, color, rings=None):
+        """带柔和投影的贴字：先铺两圈暗色，再落正字。
+
+        左下角曲名压在直播画面上，而实况画面这半边经常是亮桌面/浅色物体 ——
+        纯白字直接贴上去边缘会「化」进背景（§172.5）。投影不用硬描边（4K 下会显厚），
+        用两圈半径递增、alpha 递减的偏移副本模拟模糊，4 向 + 右下斜向共 8 次，
+        在 148px 的字上刚好是一圈 10px 级柔光。
+        """
+        if rings is None:
+            rings = ((2.0, 0.36), (4.5, 0.15))
+        for r, a in rings:
+            for dx, dy in ((-r, 0.0), (r, 0.0), (0.0, -r), (0.0, r), (r * 0.72, r * 0.72)):
+                self._draw_tex(tex_info, x + dx, y + dy, w, h, (0.0, 0.0, 0.0, a))
+        self._draw_tex(tex_info, x, y, w, h, color)
+
     def render_frame(self, i):
         self.frame_no = i
         # 片头封面：前 cover_frames 帧是独立画面，不读解码管道、不动歌词状态机。
@@ -1136,14 +1156,15 @@ class LiveRenderer:
         # ---- 底部
         self._draw_footer(t)
 
-        # 封面 → 正片：封面末尾淡黑收尾，正片头 0.28s 再从黑里「浮」出来。
-        # 两边各自淡，中间留一帧纯黑，转场才不像硬切（实测直接硬切有一下"跳"）。
-        # ⚠ 基准必须用「封面视觉结束」那一帧，不能再用 t：封面已延长 head_pad 秒，
-        #   正片第一帧的 t 已是 head_pad（≈1.0），用 t/0.28 会跳过淡入直接全亮。
+        # 封面 → 正片：封面末尾淡到 COVER_OUT_ALPHA 收住，正片头 COVER_IN_SEC 从同一亮度提亮。
+        # 叠黑 alpha 由 (1−COVER_OUT_ALPHA) 收到 0，与封面末帧严丝合缝，中间**不留黑帧**。
+        # ⚠ 基准必须是 cover_frames（正片第一帧），不是封面视觉结束帧——两者现在相等，
+        #   但一旦又把封面拉长就会算出正 alpha 直接跳过淡入。
         if self.cover_frames:
-            k = (i - self.cover_hold_frames) * self.dt / 0.28
+            k = (i - self.cover_frames) * self.dt / COVER_IN_SEC
             if k < 1.0:
-                self.p_sol["u_color"].value = (0.0, 0.0, 0.0, 1.0 - _ease(k))
+                self.p_sol["u_color"].value = (0.0, 0.0, 0.0,
+                                               (1.0 - COVER_OUT_ALPHA) * (1.0 - _ease(k)))
                 self._quad("sol", 0, 0, SW, SH)
 
         self._emit()
@@ -1163,9 +1184,11 @@ class LiveRenderer:
         self.ctx.clear(0.0, 0.0, 0.0, 1.0)
         # 封面**第一帧就是满亮**（不做淡入）：它是整支片子给观众看的第一眼，
         # 淡入会让第 0 帧变成纯黑 —— 缩略图/预览全都拿不到封面。
-        # 收尾 0.60s 平滑落到黑，再接正片头的 0.28s 淡入，中间一两帧纯黑即"短暂黑场"。
-        s = max(0.0, min(1.0, (self.cover_hold_sec - t) / 0.60))
-        a = s * s * (3.0 - 2.0 * s)
+        # 收尾 COVER_OUT_SEC 平滑落到 COVER_OUT_ALPHA（**不落到 0**）：落到 0 就是纯黑帧，
+        # 接着正片再从 0 淡入 → 中间撞出一段"卡住"的黑场（§172）。正片起手就从这个
+        # 亮度接上，两端对齐，转场是一条连续的亮度曲线。
+        s = max(0.0, min(1.0, (self.cover_hold_sec - t) / COVER_OUT_SEC))
+        a = COVER_OUT_ALPHA + (1.0 - COVER_OUT_ALPHA) * (s * s * (3.0 - 2.0 * s))
         p = i / max(1, self.cover_hold_frames - 1)
         # 两层用不同速率推近（底 3.0%、字 1.6%），产生轻微视差 → 不是一张贴在镜头前的图
         s1 = 1.0 + 0.030 * p
@@ -1320,17 +1343,18 @@ class LiveRenderer:
                                       else None))
 
     def _draw_footer(self, t):
-        # 歌名
+        # 歌名（带柔和投影，见 _tex_shadowed：曲名贴在实况画面上，不加阴影会和亮背景糊在一起）
         if self.tex_title:
             s = self.tex_title
-            self._draw_tex(s, 96, 846, s["w"], s["h"],
-                           (INK[0], INK[1], INK[2], 0.96))
+            self._tex_shadowed(s, 96, 846, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.96))
         if self.tex_artist:
             s = self.tex_artist
-            self._draw_tex(s, 98, 972, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.66))
+            self._tex_shadowed(s, 98, 972, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.66),
+                               rings=((1.6, 0.32), (3.4, 0.13)))
         if self.tex_vocal:
             s = self.tex_vocal
-            self._draw_tex(s, 98, 993, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.50))
+            self._tex_shadowed(s, 98, 993, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.50),
+                               rings=((1.6, 0.28), (3.2, 0.11)))
         # 时间（每帧都在变：按「秒」缓存纹理，最多 400 张，杜绝每帧新建纹理）
         cur = self._fmt_dur(max(0.0, t - self.head_pad))
         s = self._clock.get(cur)
@@ -1444,12 +1468,13 @@ class LiveRenderer:
         self._draw_video(t)
         self._draw_lyrics(t, idx)
         self._draw_footer(t)
-        # 与 render_frame 保持一致：正片头 0.28s 从黑浮出。静帧路径原本没有这段，
-        # 导致「封面淡出→正片」的衔接在静帧里看是硬切，误导调试（§170）。
+        # 与 render_frame 保持一致：正片头 COVER_IN_SEC 从 COVER_OUT_ALPHA 亮度提亮。
+        # 静帧路径漏掉这段会让「封面→正片」在静帧里看成硬切，误导调试（§170/§172）。
         if self.cover_frames:
-            k = (i - self.cover_hold_frames) * self.dt / 0.28
+            k = (i - self.cover_frames) * self.dt / COVER_IN_SEC
             if k < 1.0:
-                self.p_sol["u_color"].value = (0.0, 0.0, 0.0, 1.0 - _ease(k))
+                self.p_sol["u_color"].value = (0.0, 0.0, 0.0,
+                                               (1.0 - COVER_OUT_ALPHA) * (1.0 - _ease(k)))
                 self._quad("sol", 0, 0, SW, SH)
 
     def _load_still_source(self, t):

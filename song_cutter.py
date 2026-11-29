@@ -2319,7 +2319,24 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
                 % (_mdur, dur, _mdur - dur))
 
     # 3.2 片头静音保障：确保开头 ~1s 静音（不足则插入），避免"一进来就是伴奏"
-    head_pad = _ensure_head_silence(ffmpeg, out_mp3)
+    #
+    # SONGCUT_HEAD_PAD=0：**不补**这段静音。成片的音轨出声点 = cover_sec + head_pad，
+    # 补 1s 静音就等于「封面结束后还要再静 1 秒」——观众看到的是切过去了却没声音的
+    # 空档（§172）。需要「封面第 3 秒落地即出声」时把该变量设 0。
+    # ⚠ 必须在 _ensure_head_silence 之前判断：那个函数会**改写 mp3 文件**，
+    #   先补再改 head_pad 会让音轨多出一段静音且时间轴对不上。
+    _hp_env = (os.environ.get("SONGCUT_HEAD_PAD") or "").strip()
+    if _hp_env:
+        try:
+            head_pad = max(0.0, float(_hp_env))
+        except ValueError:
+            head_pad = _ensure_head_silence(ffmpeg, out_mp3)
+        else:
+            if head_pad < 0.005:
+                head_pad = 0.0
+                log("  片头不补静音（SONGCUT_HEAD_PAD=0）：封面结束那一帧即出声，无空档")
+    else:
+        head_pad = _ensure_head_silence(ffmpeg, out_mp3)
     if head_pad > 0:
         log("  片头补静音 %.2fs（原前导静音不足 %.1fs）" % (head_pad, HEAD_SIL_MIN))
 

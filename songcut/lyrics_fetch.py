@@ -175,6 +175,21 @@ def _netease(title, artist_hint=""):
     return lrc, cover, src, artist, dur_ms, relaxed
 
 
+_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
+
+
+def looks_japanese(text):
+    """含假名 → 日文歌词。
+
+    ⚠ 日文歌词**绝不可**做繁简转换：日文里的「僕/最後/乾杯/見慣れた/顔/離れ」
+    是它的正字写法，转成简体（仆/最后/干杯/见惯れた/颜/离れ）之后有两个后果：
+    ① 字形在日文字体（NotoSerifJP/SansJP）里根本不存在 → 渲染成方框豆腐块；
+    ② 语义写法错，日语读者一眼看出是中文转过来的（§172.6）。
+    2026-11-28《さよならミッドナイト》实测：「見慣れた顔」渲成「見□れた□」。
+    """
+    return bool(_KANA_RE.search(text or ""))
+
+
 def _t2s(text):
     """繁体 → 简体。歌词库上不少条目是港台来源的繁体版本，必须统一转简，
     否则同一首歌会出现「進化成更好的人」这类繁体字形。
@@ -258,7 +273,12 @@ def lrc_tail_sec(lrc):
 
 
 def clean_lrc(lrc, dur=None):
-    """清洗 LRC：去元数据署名行/无效行/翻译重复段；超出歌曲时长的行剪掉。"""
+    """清洗 LRC：去元数据署名行/无效行/翻译重复段；超出歌曲时长的行剪掉。
+
+    整份歌词按语言决定是否繁转简：日文歌原样保留（见 looks_japanese），
+    中文歌才走 _t2s。判断放在函数入口做一次，逐行判断会让「纯汉字行」漏判。
+    """
+    _ja = looks_japanese(lrc)
     out = []
     for line in (lrc or "").splitlines():
         line = line.strip()
@@ -286,7 +306,7 @@ def clean_lrc(lrc, dur=None):
                 t = int(mm.group(1)) * 60 + int(mm.group(2)) + (float("0." + mm.group(3)) if mm.group(3) else 0)
                 if t > dur * 1.2 + 5:
                     continue
-        out.append(tags + _t2s(txt))
+        out.append(tags + (txt if _ja else _t2s(txt)))
     # 合并连续空行
     merged, blank = [], False
     for l in out:
