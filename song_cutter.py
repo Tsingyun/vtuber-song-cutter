@@ -50,6 +50,7 @@ from songcut import char_align                        # noqa: E402  字符级强
 from songcut import wave_refine                       # noqa: E402  波形边界精修
 from songcut import decor_pick                        # noqa: E402  标题装饰方案自动匹配
 from songcut import timeline_sync                     # noqa: E402  切入点检测 + 时间轴同步
+from songcut import intro_start                       # noqa: E402  前奏起点（原曲对齐，权威）
 from songcut import spec as SPEC                     # noqa: E402  成片规格唯一真源（RULES §86）
 from songcut import style as STYLE_SRC               # noqa: E402  风格 A/B 的唯一真源（RULES §112）
 try:
@@ -2242,13 +2243,48 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         except Exception as _e:
             log("  音乐边界: 跳过（%s）" % (str(_e) or repr(_e))[:120])
 
+    # 2.45 前奏起点（原曲对齐 · 权威判定）2026-11-29 —— RULES §173
+    #   旧链路全靠能量/音乐帧启发式（find_head 取最早合格音乐帧、head_after_valley
+    #   取深静音谷后沿、wave_refine 取活动沿），在三种情形**必然**错位：
+    #     ① 先说几句话再放伴奏 → 说话被当前奏，切早（11/28 实测早 16.92s）
+    #     ② 先试唱一句再重新开始 → 伪起点，切早（昨日青空 / 晚婚）
+    #     ③ 几乎无前奏直接开唱   → 切点被推到第一句人声，连前奏带第一句一起丢
+    #        （11/28《さよならミッドナイト》实测丢 7s，成片从第二句唱起）
+    #   根因是这些判据都在问「这段能量像不像音乐」，而正确答案只取决于
+    #   「这段等于原曲的第几秒」。伴奏就是原曲文件本身（同源），所以这是纯
+    #   对齐问题 —— 开源界（audalign 音频指纹 / librosa chroma 互相关 / DTW）
+    #   的标准做法。测出偏移即**覆盖**上面全部启发式结果。
+    _ref_info = None
+    _intro = None
+    try:
+        _ref_info = timeline_sync.match_ref(fetch_name, linfo.get("artist") or artist,
+                                            workdir, log=log)
+        if _ref_info.get("ok"):
+            _intro = intro_start.detect(ffmpeg, src, _ref_info["ref"], cs, log=log)
+            if _intro.get("ok"):
+                log("  前奏起点: %.3f（原曲对齐 移调%+d 峰值%.2f 残差中位%.3fs "
+                    "起音+%.0fdB 谷%.3f）→ 切点 %.2f → %.2f"
+                    % (_intro["intro_abs"], _intro["rot"], _intro["score"],
+                       _intro.get("residual_med") or 0.0, _intro.get("rise_db") or 0.0,
+                       _intro.get("valley") or 0.0, cs, _intro["cut_start"]))
+                cs = _intro["cut_start"]
+                onset_abs = _intro["intro_abs"]
+            else:
+                log("  前奏起点: 原曲对齐不可用（%s）→ 沿用启发式切点 %.2f"
+                    % ("；".join(_intro.get("notes") or ["?"]), cs))
+        else:
+            log("  前奏起点: 无参考原曲（%s）→ 沿用启发式切点 %.2f"
+                % (_ref_info.get("reason", "?"), cs))
+    except Exception as _e:
+        log("  前奏起点: 跳过（%s）" % (str(_e) or repr(_e))[:120])
+
     # 2.5 原曲分析（默认执行）：全曲 DTW 速度比 + 局部互相关校正锚点。
     #     产出 ①精确伴奏结束点（尾部切点 = 乐句结束 + 余韵）②歌词时间轴。
     #     ⚠ 用 fetch_name + 抓取到的演唱版歌手下载原曲 —— 她唱的是哪版就对齐哪版；
     #       传原唱歌手会把原唱版伴奏下载来 DTW（编曲不同 → slope 跑飞 → 降级）。
     sync = timeline_sync.analyze(fetch_name, linfo.get("artist") or artist,
                                  ffmpeg, src, onset_abs, cs, ce, lrc or "",
-                                 workdir, log=log)
+                                 workdir, ref_info=_ref_info, log=log)
     if sync.get("ok"):
         corr = ("，互相关校正 %+.3fs" % -sync["med"]) if sync.get("corrected") else ""
         log("  原曲分析: slope=%.5f 残差RMS=%.3fs%s，锚点=%.3f" % (
@@ -2404,6 +2440,50 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         if lrc and _ov_pad > 0:
             lrc = _shift_lrc(lrc, _ov_pad)
             log("  歌词时间轴: 片头补静音 %.3fs → 歌词整体后移（override 口径对齐）" % _ov_pad)
+    # 3.5a 前奏锚点直接建轴（2026-11-29）：原曲对齐成功时偏移是**实测值**，
+    #      不再让 DTW/CTC 二次推断 —— 重复副歌会让 DTW 匹到别的遍数，主播移调
+    #      会让 chroma 校验整体失配（实测本首升 2 个半音，旧链因此判「不合格」
+    #      并降级到 CTC，38 行里 17 行靠插值）。
+    #      建完立即做全曲数值体检（每行反查实际演唱位置），不过关就丢弃、走降级链。
+    if tl_src == "raw" and lrc and _intro and _intro.get("ok"):
+        _ax = intro_start.build_axis(lrc, _intro["intro_abs"], _intro["cut_start"],
+                                     head_pad)
+        _rf = {}
+        if _ax:
+            # 逐行实测校正：跳段/局部改唱时常数偏移不够用（末三行曾整体早 3.1s）
+            _ax, _rf = intro_start.refine_axis(ffmpeg, src, _ref_info["ref"], _ax,
+                                               _intro["cut_start"],
+                                               _intro["intro_abs"],
+                                               rot=_intro["rot"], log=log)
+            if _rf.get("applied"):
+                log("  轴校正: %d 行按实测位移（跳段 %s）"
+                    % (_rf["applied"],
+                       "，".join("%+.1fs×%d行" % (v, b - a + 1)
+                                for a, b, v in (_rf.get("steps") or [])) or "?"))
+        _nom = []
+        for _ln in lrc.splitlines():
+            _s = _ln.strip()
+            if not _s or _s.startswith("#"):
+                continue
+            _m = re.match(r"\[(\d{1,3}):(\d{1,2}(?:\.\d+)?)\]", _s)
+            if _m:
+                _nom.append(int(_m.group(1)) * 60 + float(_m.group(2)))
+        _chk = intro_start.axis_check(ffmpeg, src, _ref_info["ref"], _ax,
+                                      _intro["cut_start"],
+                                      intro_abs=_intro["intro_abs"],
+                                      rot=_intro["rot"], nominal=_nom, log=log)
+        if _ax and _chk.get("ok"):
+            lrc, tl_src = _ax, "intro"
+            log("  歌词时间轴: 前奏锚点映射（%d 行，整体 %+.3fs）· 体检 %d 行 "
+                "中位%+.2fs P90 %.2fs 最差 %.2fs"
+                % (len([x for x in _ax.splitlines() if x.strip()]),
+                   _intro["intro_abs"] - _intro["cut_start"], _chk["n"],
+                   _chk["med"], _chk["p90"], _chk["worst"]))
+        else:
+            log("  ⚠ 前奏锚点轴体检未通过（%s）→ 丢弃，改走对齐链"
+                % (_chk.get("reason") or "中位 %.2fs P90 %.2fs 最差 %.2fs"
+                   % (_chk.get("med_abs", 9.0), _chk.get("p90", 9.0),
+                      _chk.get("worst", 9.0))))
     if tl_src == "raw" and lrc and sync.get("ok"):
         lrc2 = timeline_sync.render_lrc(sync, lrc, head_pad)
         if lrc2:

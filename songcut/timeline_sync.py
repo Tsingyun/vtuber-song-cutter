@@ -167,9 +167,12 @@ def _chroma(y, sr=LC_SR, hop=LC_HOP):
     return np.ascontiguousarray(C.T.astype(np.float32))          # (T, 12)
 
 
-def _local_delta(Y, X, t_ref, t_pred):
+def _local_delta(Y, X, t_ref, t_pred, rot=0):
     """局部互相关：录播 t_pred 处实际对应的原曲时间 − t_ref（精度 ≈ 12ms）。
-    X 以 cut_start 为 0 点，Y 以原曲文件 0 点为 0 点。"""
+    X 以 cut_start 为 0 点，Y 以原曲文件 0 点为 0 点。
+
+    rot：移调半音数（她常升降调唱，chroma 必须整体旋转才匹得上；见 _estimate_rot）。
+    """
     a = t_pred - SEG_PRE
     if a < 0:
         return None, 0.0
@@ -182,6 +185,8 @@ def _local_delta(Y, X, t_ref, t_pred):
     lo = max(0.0, t_ref - SEARCH)
     rp = Y[int(lo * sr): int(min(len(Y) / sr, t_ref + SEARCH + SEG_LEN) * sr)]
     Cr = _chroma(rp)
+    if rot:
+        Cr = np.roll(Cr, rot, axis=1)
     if Cr.shape[0] < n + 4:
         return None, 0.0
     m = Cr.shape[0] - n + 1
@@ -191,6 +196,39 @@ def _local_delta(Y, X, t_ref, t_pred):
     k0 = int(np.argmax(sims))
     m_time = lo + k0 * LC_HOP / sr
     return float((m_time + SEG_PRE) - t_ref), float(sims[k0])
+
+
+def _estimate_rot(Y, X, sr=LC_SR, span=30.0):
+    """粗估移调：原曲 1/4 处取 span 秒，在整段 X 上滑窗，返回最佳 12 移调。
+
+    直播里她经常升降调唱（11/28《さよならミッドナイト》+2 半音）。chroma 不旋
+    转就匹不上：峰值 0.15（纯噪声）→ 局部校验必然判「未达标」→ 整条 DTW 锚点
+    被丢弃，退化成 CTC/插值轴。旋转后同一点位峰值 0.53，残差 0.05s。
+    返回 (rot, 峰值, 优势比)；不可靠时返回 (0, 0, 1) 保持旧行为。
+    """
+    try:
+        from intro_start import _slide_sim
+        if len(Y) < 60 * sr or len(X) < 60 * sr:
+            return 0, 0.0, 1.0
+        a = max(0.0, len(Y) / float(sr) * 0.25)
+        seg = _chroma(Y[int(a * sr):int(min(len(Y), a * sr + span * sr))])
+        Cx = _chroma(X)
+        if seg.shape[0] < 20 or Cx.shape[0] < seg.shape[0] + 20:
+            return 0, 0.0, 1.0
+        peaks = []
+        for rot in range(12):
+            s = _slide_sim(Cx, np.roll(seg, rot, axis=1))
+            if s.size:
+                peaks.append((float(np.max(s)), rot))
+        peaks.sort(reverse=True)
+        best, rot = peaks[0]
+        second = peaks[1][0] if len(peaks) > 1 else 0.0
+        ratio = best / (second + 1e-9)
+        if ratio < 1.15 or best < 0.30:
+            return 0, best, ratio
+        return int(rot), best, ratio
+    except Exception:
+        return 0, 0.0, 1.0
 
 
 def analyze(title, artist, ffmpeg, src, onset_abs, cut_start, rough_end, lrc_text,
@@ -229,6 +267,22 @@ def analyze(title, artist, ffmpeg, src, onset_abs, cut_start, rough_end, lrc_tex
             pass
         X = X / (np.max(np.abs(X)) + 1e-9)
 
+        # ★ 移调估计（2026-11-29 新增）：她升降调唱时 chroma 必须整体旋转，
+        #   否则局部校验全部失配 → 整条锚点被丢弃 → 退化成插值轴。
+        _Yc = _Xc = None
+        rot, rot_peak, rot_ratio = 0, 0.0, 1.0
+        try:
+            import librosa
+            _Yc = librosa.resample(np.asarray(Y, dtype=np.float32),
+                                   orig_sr=LS.SR, target_sr=LC_SR)
+            _Xc = librosa.resample(np.asarray(X, dtype=np.float32),
+                                   orig_sr=onset_v2.SR, target_sr=LC_SR)
+            rot, rot_peak, rot_ratio = _estimate_rot(_Yc, _Xc)
+            if rot:
+                log("    移调: %+d 半音（峰值 %.2f，优势 %.2f×）" % (rot, rot_peak, rot_ratio))
+        except Exception:
+            rot, rot_peak, rot_ratio = 0, 0.0, 1.0
+
         # 全曲 DTW（先验偏移锚定，避免「翻唱窗口长于原曲」时粗对齐失效）
         prior = max(0.0, head - (onset_abs - cut_start))
         res = LS.align_audio(Y, X, verbose=False, prior=prior)
@@ -260,17 +314,20 @@ def analyze(title, artist, ffmpeg, src, onset_abs, cut_start, rough_end, lrc_tex
         info = dict(ok=True, slope=slope, slope_raw=round(slope_raw, 6),
                     head=head, song_len=song_len,
                     onset_abs=onset_abs, cut_start=cut_start,
+                    rot=rot, rot_peak=round(rot_peak, 3),
                     rms=0.0, med=0.0, n=0, sim=0.0, corrected=False)
 
         # 局部互相关校验 + 系统性偏移校正
         # 注意：_local_delta 按 LC_SR(22050Hz) 索引，X/Y 需重采样到同速率
         if lrc_text:
             try:
-                import librosa
-                Yc = librosa.resample(np.asarray(Y, dtype=np.float32),
-                                      orig_sr=LS.SR, target_sr=LC_SR)
-                Xc = librosa.resample(np.asarray(X, dtype=np.float32),
-                                      orig_sr=onset_v2.SR, target_sr=LC_SR)
+                Yc, Xc = _Yc, _Xc
+                if Yc is None or Xc is None:
+                    import librosa
+                    Yc = librosa.resample(np.asarray(Y, dtype=np.float32),
+                                          orig_sr=LS.SR, target_sr=LC_SR)
+                    Xc = librosa.resample(np.asarray(X, dtype=np.float32),
+                                          orig_sr=onset_v2.SR, target_sr=LC_SR)
                 lines = LS.parse_lrc(lrc_text)
             except Exception:
                 lines = []
@@ -283,7 +340,7 @@ def analyze(title, artist, ffmpeg, src, onset_abs, cut_start, rough_end, lrc_tex
                     t_pred = onset_abs + (t_lrc - head) * slope - cut_start
                     if t_pred < SEG_PRE + 0.5 or t_pred > (rough_end - cut_start) - 2.0:
                         continue
-                    d, sim = _local_delta(Yc, Xc, t_lrc, t_pred)
+                    d, sim = _local_delta(Yc, Xc, t_lrc, t_pred, rot=rot)
                     if d is not None:
                         deltas.append(d)
                         sims.append(sim)
@@ -321,13 +378,24 @@ def _tag(t):
 
 
 def render_lrc(sync, lrc_text, head_pad=0.0):
-    """把 LRC（原曲时间轴）映射到成品相对 0 点。失败返回 None（调用方降级）。"""
+    """把 LRC（原曲时间轴）映射到成品相对 0 点。失败返回 None（调用方降级）。
+
+    口径：LRC 时间戳是**歌曲时间**，t=0 就是原曲有声起点；而 `sync["onset_abs"]`
+    正是这个「有声起点」在录播里的绝对时刻。所以直接相加即可：
+
+        t_成品 = onset_abs + t_lrc·slope − cut_start + head_pad
+
+    ⚠ 不要再减 `sync["head"]`（2026-11-29 修）：head 是**参考 mp3 文件**的静音
+      前导（网易云文件常带 1~2s 数字零，本首实测 2.00s），LRC 的时间基里没有它。
+      减掉等于把整轴提前 head 秒 —— 表现为「歌词比人声早 2 秒」，而 QC 的
+      L09 拿同一份轴自证，查不出来。
+    """
     try:
         import lyrics_sync as LS
         lines = LS.parse_lrc(lrc_text)
         out = []
         for t, txt in lines:
-            tf = sync["onset_abs"] + (float(t) - sync["head"]) * sync["slope"] \
+            tf = sync["onset_abs"] + float(t) * sync["slope"] \
                 - sync["cut_start"] + head_pad
             out.append("%s%s" % (_tag(tf), txt))
         return "\n".join(out) + "\n" if out else None
