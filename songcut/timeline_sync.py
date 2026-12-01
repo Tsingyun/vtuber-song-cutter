@@ -23,6 +23,7 @@
 （互相关残差 RMS > 阈值）、校验点不足、歌词行数过少 —— 每种都落日志。
 """
 import os
+import re
 import sys
 
 import numpy as np
@@ -110,12 +111,29 @@ def match_ref(title, artist, workdir, log=print):
         cands = nt.search_top(title, artist or "", n=5)
         if not cands:
             return dict(ok=False, reason="网易云无搜索结果")
+        # 歌手硬校验（RULES §175）：同名翻唱常比原唱更火，search_top 的 +0.35 加权
+        # 只是"排序倾向"，压不住"翻唱名恰好完全同名"的情形。
+        # 2026-11-30《海海海》实测：网易云根本没有阿悄原版（只有小雪/冰心/Cosmo 等
+        # 翻唱），加权后仍选了小雪 → 歌词/封面全挂到翻唱者身上（画面却标原唱阿悄，
+        # 两边打架）。这里先只保留歌手匹配的候选；一个都没有才回退全量，并在
+        # reason 里留痕，避免"悄悄替换成翻唱版"。
+        _miss = ""
+        if artist:
+            def _n(s):
+                return re.sub(r"[\s·・,，&()（）\[\]【】]", "", (s or "")).lower()
+            _a = _n(artist)
+            _hit = [c for c in cands if _a and _a in _n(c.get("artist"))]
+            if _hit:
+                cands = _hit
+            else:
+                _miss = "网易云无「%s」原唱版（候选全是翻唱），已按实际演唱版对齐" % artist
+                log("  ⚠ %s" % _miss)
         cache = os.path.join(workdir, "_media_cache", "timeline")
         os.makedirs(cache, exist_ok=True)
         for c in cands[:3]:                      # 缓存优先
             p = os.path.join(cache, "ref_%s.mp3" % c.get("id"))
             if os.path.exists(p) and os.path.getsize(p) > 200000:
-                return dict(ok=True, ref=p, sid=c.get("id"))
+                return dict(ok=True, ref=p, sid=c.get("id"), note=_miss)
         for c in cands[:3]:                      # 逐个下载
             p = os.path.join(cache, "ref_%s.mp3" % c.get("id"))
             try:
@@ -124,7 +142,7 @@ def match_ref(title, artist, workdir, log=print):
                 got = None
             if got and os.path.exists(p) and os.path.getsize(p) > 200000:
                 log("  原曲下载: id=%s %s（320k）" % (c.get("id"), c.get("name", "")))
-                return dict(ok=True, ref=p, sid=c.get("id"))
+                return dict(ok=True, ref=p, sid=c.get("id"), note=_miss)
         return dict(ok=False, reason="原曲下载失败（前 3 候选均不可用/非免费且无 VIP cookie）")
     except Exception as e:
         return dict(ok=False, reason="匹配异常: %s" % (str(e) or repr(e))[:160])
