@@ -1874,11 +1874,18 @@ def _pre_render_gate(dur, lrc, linfo, tl_src, cov, date, disp, audit=None):
         _msg = ("G5 时间轴验收：中位偏差 %+.2fs / P90 %+.2fs / 通过率 %.0f%%"
                 "（滑窗 ASR 独立复测 %d 行）" % (_md, _p90, _hr * 100,
                                                 _sv.get("judged", 0)))
-        if abs(_md) > 1.2 or _p90 > 2.5:
+        # 阈值收紧（2026-12-01）：旧值 |md|>1.2 才拦，而 11/30《海海海》实测轴整体
+        # 晚 1.2s（官方 LRC 打轴与她的实际演唱错位），G5 报 -1.03 只判 WARN 直接出片，
+        # 用户一眼就听出「字幕慢半秒到一秒」。人对 0.5s 就能感知，验收阈值必须低于
+        # 感知阈值：>0.85s 一律拦下（此时真实偏差约 0.5~0.6s）。
+        if abs(_md) > 0.85 or _p90 > 2.2:
             fail.append(_msg + "。歌词与演唱整体不同步（唱到下一句还停在上一句 / "
-                              "还没开口就滚）。先 --force 重取时间轴；仍不行则手工 "
+                              "还没开口就滚）。⚠ 先查「官方 LRC 打轴 vs 实际演唱」："
+                              "伴奏与原曲 chroma 同步、而人声对不上时，轴要按实测人声"
+                              "平移（k=1 常数偏移），别信 axis_check 的「自证中位 0」。"
+                              "先 --force 重取时间轴；仍不行则手工 "
                               "--lrc-override（口径：cut 相对时间、不含补静音）")
-        elif _p90 > 1.8 or _hr < 0.60:
+        elif abs(_md) > 0.50 or _p90 > 1.6 or _hr < 0.60:
             warn.append(_msg + "。个别行偏早/偏晚，建议抽帧复核")
     elif audit and audit.get("ok") is not None and audit.get("rate") is not None:
         _n = audit["ok"] + audit["bad"]
