@@ -139,6 +139,36 @@ class Netease(object):
         except Exception:
             return {"lrc": "", "klyric": "", "tlyric": ""}
 
+    def album_info(self, song_id):
+        """专辑名 + 发行年份（画面左下角档案标签用）。
+
+        ⚠ 只认**原曲条目**的专辑：search_top 命中歌手硬校验后的 sid 才是原唱版，
+          翻唱版的专辑名/年份是翻唱者的，标上去就是错资料（RULES §178）。
+        publishTime 是 UTC 毫秒；发行日按华语唱片惯例记 UTC+8，否则元旦发行的
+        专辑会被算到上一年（2012-01-01 00:00 CST = 2011-12-31 UTC）。
+        """
+        import datetime
+        try:
+            r = self.s.get("https://music.163.com/api/song/detail",
+                           params={"ids": "[%s]" % song_id}, timeout=(10, 25))
+            songs = r.json().get("songs") or []
+        except Exception:
+            return None
+        if not songs:
+            return None
+        al = songs[0].get("album") or {}
+        name = (al.get("name") or "").strip()
+        year = None
+        pt = al.get("publishTime")
+        if isinstance(pt, (int, float)) and pt > 0:
+            try:
+                year = datetime.datetime.utcfromtimestamp(pt / 1000.0 + 8 * 3600).year
+            except (ValueError, OSError):
+                year = None
+        if not name and not year:
+            return None
+        return {"album": name or None, "year": year}
+
     def audio_url(self, song_id, br=320000):
         """播放地址。VIP/无版权歌在未登录或权限不足时 url=null（code=-110）。
         br: 320000=高品(VIP) / 999000=无损(VIP 需更高等级) / 192000=标准。"""

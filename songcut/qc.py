@@ -409,8 +409,10 @@ def _near_lyric_switch(frame, lyric_times, fps=60.0, tol_frame=3):
 
 
 def check_video(ffmpeg, mp4, nframes, windows=12, win=10, seed=20260930, deep=False,
-                lyric_times=None, fps=60.0):
-    """lyric_times: 歌词各行起点（秒）。用于把「歌词换行」的亮度跳变从脉冲里剔除。"""
+                lyric_times=None, fps=60.0, tail_guard_s=0.0):
+    """lyric_times: 歌词各行起点（秒）。用于把「歌词换行」的亮度跳变从脉冲里剔除。
+    tail_guard_s: 片尾设计内黑场长度（渐隐 + 纯黑保持）。这段**按设计**必然又黑又静止，
+    不排除的话 V03 每首都会报「黑帧」、V04 每首都会报「卡顿」（2026-12-03 §178）。"""
     out = []
     if nframes <= 0:
         return [Finding("V01", "画面", "帧数", BLOCK, False, "无法读取帧数", {}, "")], 0
@@ -419,6 +421,10 @@ def check_video(ffmpeg, mp4, nframes, windows=12, win=10, seed=20260930, deep=Fa
     exp = int(round(float(nframes)))
     out.append(Finding("V01", "画面", "帧数", PASS, True,
                        "%d 帧（%.2fs @60）" % (exp, exp / 60.0), {"nframes": exp}, ""))
+
+    # 片尾黑场护栏：最后 guard 帧整段不参与黑帧/卡顿/闪烁判定（只报告，不判缺陷）
+    guard = int(round(max(0.0, float(tail_guard_s)) * fps)) if tail_guard_s else 0
+    guard = min(guard, max(0, exp - int(fps * 2)))       # 护栏绝不吞掉整片
 
     # 抽样：首 1 窗 + 尾 1 窗 + 随机（固定种子可复现）
     rnd = random.Random(seed)
@@ -440,6 +446,11 @@ def check_video(ffmpeg, mp4, nframes, windows=12, win=10, seed=20260930, deep=Fa
         if arr is None or len(arr) < 2:
             continue
         g = arr.astype(np.float32)
+        if guard and s + len(g) > exp - guard:          # 窗口尾部压进片尾黑场 → 截掉那段
+            cut = (exp - guard) - s
+            if cut < 2:
+                continue
+            g = g[:cut]
         mean = g.mean(axis=(1, 2))
         for k, mv in enumerate(mean):
             if mv < TH["black_block"]:
@@ -514,6 +525,7 @@ def check_video(ffmpeg, mp4, nframes, windows=12, win=10, seed=20260930, deep=Fa
     out.append(Finding("V03", "画面", "无黑帧", sev, ok, det,
                        {"黑帧阈值": TH["black_block"], "偏暗阈值": TH["black_warn"],
                         "抽样帧": got, "片头淡入帧数": len(_intro),
+                        "片尾护栏帧数": guard,
                         "片头亮度序列": [round(v, 1) for v in _iv]},
                        "黑帧 → 渲染首帧未预热/素材未加载；定位到帧号后用 shot_frame.cjs 复现"))
 
@@ -890,7 +902,8 @@ def run_qc(mp4, *, entry=None, lrc_text=None, ref_lrc_text=None, ffmpeg=None,
     if entry.get("cut_end") and entry.get("cut_start"):
         want_dur = (float(entry["cut_end"]) - float(entry["cut_start"])
                     + float(entry.get("head_pad", 0) or 0)
-                    + float(entry.get("cover_sec", 0) or 0))   # 片头封面是静音的等长附加段
+                    + float(entry.get("cover_sec", 0) or 0)   # 片头封面是静音的等长附加段
+                    + float(entry.get("tail_sec", 0) or 0))  # 结尾渐隐后的纯黑保持（同样只有画面）
     head_pad = float(entry.get("head_pad", 0) or 0)
 
     # D01: 成片时长 vs 原曲官方时长（manifest.orig_duration_s，来自网易云元数据）。
@@ -949,8 +962,14 @@ def run_qc(mp4, *, entry=None, lrc_text=None, ref_lrc_text=None, ffmpeg=None,
                                     "解码失败：%s" % str(e)[:160], {}, "成片音轨损坏，重新混流"))
 
     _lt = [float(r["t"]) for r in rows] if rows else None
+    # 片尾渐隐 + 纯黑保持：这段按设计就是「越走越黑、最后静止」，必须从黑帧/卡顿判定里排除，
+    # 否则每首正常出片都会被 V03/V04 判成缺陷（§178）。
+    _tail_guard = 0.0
+    if float(entry.get("tail_sec") or 0) > 0:
+        _tail_guard = (float(entry.get("tail_sec") or 0)
+                       + float(entry.get("fade_sec") or 2.6) + 0.2)
     vf, ngrab = check_video(ffmpeg, mp4, int(ctx["nframes"] or 0), windows, win, seed, deep,
-                            lyric_times=_lt)
+                            lyric_times=_lt, tail_guard_s=_tail_guard)
     findings += vf
     findings += check_lyrics(rows, lrc_text, ref_rows, ctx["duration"],
                              x, sr if x is not None else 22050,

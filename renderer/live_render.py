@@ -88,6 +88,18 @@ COVER_SEC = 3.0                     # 片头封面的默认时长（秒，静音
 TITLE_PX = 74.0
 LABEL_PX = 11.5
 CLOCK_PX = 25.0
+# 左下角档案块的行位（精灵 y，设计坐标）。原版只有 original(972)/vocal(993) 两行；
+# 2026-12-03 加「专辑 / 发行」两行后整块上移、行距由 21 收到 19：底栏下沿紧挨
+# 进度条(y=1032)，按原行距排第四行会把墨迹压到条上（实测重叠 6.5px）。
+# 11.5px 精灵 h≈27.5、内含 8px 内边距 → 墨迹区间 [y+8, y+19.5]；此刻末行底 1022.5，
+# 距条 9.5px，既不像贴边也不会看着悬空。
+FOOT_ARTIST_Y = 946.0
+FOOT_VOCAL_Y = 965.0
+FOOT_ALBUM_Y = 984.0
+FOOT_YEAR_Y = 1003.0
+# 结尾渐隐：歌末前 FADE_SEC 起淡到全黑，随后保持 TAIL_SEC 纯黑（与 song_cutter 同步）
+FADE_SEC = 2.6
+TAIL_SEC = 0.7
 
 INK = (242 / 255.0, 236 / 255.0, 230 / 255.0)
 ACCENT = (232 / 255.0, 164 / 255.0, 182 / 255.0)
@@ -466,6 +478,10 @@ class LiveRenderer:
         self.cover_hold_frames = self.cover_frames
         self.cover_hold_sec = self.cover_hold_frames / float(self.fps)
         self.duration = float(job.get("duration") or 0.0) + self.head_pad
+        # 结尾渐隐与纯黑保持：口径由 song_cutter 给（FADE_SEC / TAIL_SEC），
+        # 渲染器只负责执行 —— 两处写死数值总有一天会对不上。
+        self.fade_sec = float(job.get("fade_sec") or FADE_SEC)
+        self.tail_sec = float(job.get("tail_sec") or 0.0)
         self.cut_start = float(job.get("cutStart") or 0.0)
         self.src = job.get("source") or ""
         self.preset = str(job.get("nvencPreset") or job.get("preset") or "p5")
@@ -652,6 +668,15 @@ class LiveRenderer:
         self.tex_vocal = self._label(self._vocal_line(), self.sans, LABEL_PX, 300, 8)
         self.tex_clock = self._label("00:00", self.sans, CLOCK_PX, 400, 8)
         self.tex_total = self._label(self._fmt_dur(self.duration), self.sans, CLOCK_PX * 0.66, 300, 8)
+        # 左下角档案标签：专辑一行、发行年一行（缺一项只画一项，都缺整块不出现，§178）。
+        # 1 组/行的写法与上面 original / vocal 同构 —— 底栏是一列字段，不是一句短语；
+        # 两组挤在同一行时「专辑《x》」与「发行 y」之间会空出 29px，读起来像断开的两个东西。
+        _alb = (self.job.get("album") or "").strip()
+        _ayr = self.job.get("albumYear")
+        self.tex_album = (self._credit_line([("专辑", "《%s》" % _alb)])
+                          if _alb else None)
+        self.tex_year = (self._credit_line([("发行", str(_ayr))])
+                         if _ayr else None)
         self.tex_head = self._build_head()
         log("[live] 歌词纹理 %d 行（%.1fs）" % (len(self.sprites), time.time() - t0))
 
@@ -660,6 +685,26 @@ class LiveRenderer:
             return None
         img, w, h, _ = text_mask(text, kind, px, weight, pad=pad, ss=2.0)
         return {"tex": self._upload(img), "w": w, "h": h}
+
+    def _credit_line(self, pairs, gap_lv=6.0, gap_pair=24.0):
+        """档案标签行：一组「标签 + 值」，标签压暗、值抬亮（唱片内页的字段感）。
+
+        返回 [{s:精灵, x:相对偏移, a:alpha}]，x 已经按「去内边距后的墨迹右缘」累加，
+        所以 `专辑` 挨着 `《仰望》`、`发行` 挨着 `2011`，两组之间留 gap_pair 的呼吸 ——
+        直接把精灵贴着摆会因为每个精灵自带 8px 透明内边距而多出一倍的死缝。
+        """
+        parts, cx = [], 0.0
+        for lab, val in pairs:
+            for text, weight, alpha, gap in ((lab, 300, 0.34, gap_lv),
+                                             (val, 400, 0.62, gap_pair)):
+                if not text:
+                    continue
+                s = self._label(text, self.sans, LABEL_PX, weight, 8)
+                if not s:
+                    continue
+                parts.append({"s": s, "x": cx - 8.0, "a": alpha})
+                cx += (s["w"] - 16.0) + gap
+        return parts or None
 
     def _label_tracked(self, text, kind, px, weight, track=0.0, pad=8.0, ss=2.0):
         """带字距的小标签（刊头文字）。text_mask 不做 tracking，这里逐字排。"""
@@ -1076,6 +1121,37 @@ class LiveRenderer:
                 self._draw_tex(tex_info, x + dx, y + dy, w, h, (0.0, 0.0, 0.0, a))
         self._draw_tex(tex_info, x, y, w, h, color)
 
+    def _draw_credit(self, parts, x, y):
+        """把 `_credit_line` 造好的一组标签按基线铺出去（叠同一圈投影）。"""
+        for p in parts or ():
+            s = p["s"]
+            self._tex_shadowed(s, x + p["x"], y, s["w"], s["h"],
+                               (INK[0], INK[1], INK[2], p["a"]),
+                               rings=((1.4, 0.22), (2.8, 0.09)))
+
+    def _fade_alpha(self, t):
+        """结尾渐隐的叠黑不透明度 0~1（歌末 = 1）。
+
+        曲线用 smoothstep：起点/终点一阶导为 0，前 0.3s 几乎看不出在暗下去，
+        中段才明显下降 —— 观感是「画面自己沉下去」，不是「有人拧了亮度旋钮」。
+        歌末之后（纯黑保持段）p 已 ≥1，恒为 1，不会回弹。
+        """
+        d = float(self.duration)
+        if d <= 0.001:
+            return 0.0
+        p = (t - (d - self.fade_sec)) / max(1e-6, self.fade_sec)
+        if p <= 0.0:
+            return 0.0
+        p = min(1.0, p)
+        return p * p * (3.0 - 2.0 * p)
+
+    def _draw_fade(self, t):
+        """把结尾渐隐的叠黑画到整帧上（离线帧与静帧共用一份，避免两处漂移）。"""
+        fa = self._fade_alpha(t)
+        if fa > 0.0004:
+            self.p_sol["u_color"].value = (0.0, 0.0, 0.0, fa)
+            self._quad("sol", 0, 0, SW, SH)
+
     def render_frame(self, i):
         self.frame_no = i
         # 片头封面：前 cover_frames 帧是独立画面，不读解码管道、不动歌词状态机。
@@ -1166,6 +1242,10 @@ class LiveRenderer:
                 self.p_sol["u_color"].value = (0.0, 0.0, 0.0,
                                                (1.0 - COVER_OUT_ALPHA) * (1.0 - _ease(k)))
                 self._quad("sol", 0, 0, SW, SH)
+
+        # ---- 结尾渐隐：整帧叠黑（人物/歌词/字幕/底栏/专辑标签一起沉下去）----
+        # 必须画在所有元素之后、_emit 之前：少画一层就会出现「只剩歌词亮着」的割裂感。
+        self._draw_fade(t)
 
         self._emit()
 
@@ -1349,12 +1429,21 @@ class LiveRenderer:
             self._tex_shadowed(s, 96, 846, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.96))
         if self.tex_artist:
             s = self.tex_artist
-            self._tex_shadowed(s, 98, 972, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.66),
+            self._tex_shadowed(s, 98, FOOT_ARTIST_Y, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.66),
                                rings=((1.6, 0.32), (3.4, 0.13)))
         if self.tex_vocal:
             s = self.tex_vocal
-            self._tex_shadowed(s, 98, 993, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.50),
+            self._tex_shadowed(s, 98, FOOT_VOCAL_Y, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.50),
                                rings=((1.6, 0.28), (3.2, 0.11)))
+        # 专辑 / 发行年：与上面两行同一套微型排版，标签更淡、值略亮 ——
+        # 「资料标签」不该和「署名」抢同一档存在感。
+        # 传 98+8 而不是 98：`_credit_line` 的 x 是「精灵左缘相对墨迹原点」的偏移
+        # （首个 part 带 -pad），而 98 是精灵左上角口径；不给回 8px 会整体左移一格，
+        # 四行的左缘就对不齐了。
+        if self.tex_album:
+            self._draw_credit(self.tex_album, 106.0, FOOT_ALBUM_Y)
+        if self.tex_year:
+            self._draw_credit(self.tex_year, 106.0, FOOT_YEAR_Y)
         # 时间（每帧都在变：按「秒」缓存纹理，最多 400 张，杜绝每帧新建纹理）
         cur = self._fmt_dur(max(0.0, t - self.head_pad))
         s = self._clock.get(cur)
@@ -1476,6 +1565,7 @@ class LiveRenderer:
                 self.p_sol["u_color"].value = (0.0, 0.0, 0.0,
                                                (1.0 - COVER_OUT_ALPHA) * (1.0 - _ease(k)))
                 self._quad("sol", 0, 0, SW, SH)
+        self._draw_fade(t)
 
     def _load_still_source(self, t):
         ff = os.environ.get("FFMPEG_BIN") or "ffmpeg"
@@ -1512,10 +1602,13 @@ class LiveRenderer:
 
     def run(self):
         self.prepare()
-        frames = self.cover_frames + int(round(self.duration * self.fps))
-        log("[live] 输出 %dx%d@%d，%d 帧（%.1fs = 封面 %.2fs + 正片 %.2fs）→ %s"
+        # 尾帧 = 渐隐完成后的纯黑保持（tail_sec）。它只延长**画面**，音轨由混流侧
+        # apad 补等长静音 —— 音频一秒都不改（§178）。
+        self.tail_frames = int(round(self.tail_sec * self.fps))
+        frames = self.cover_frames + int(round(self.duration * self.fps)) + self.tail_frames
+        log("[live] 输出 %dx%d@%d，%d 帧（%.1fs = 封面 %.2fs + 正片 %.2fs + 黑场 %.2fs）→ %s"
             % (self.W, self.H, self.fps, frames,
-               frames / float(self.fps), self.cover_sec, self.duration, self.out))
+               frames / float(self.fps), self.cover_sec, self.duration, self.tail_sec, self.out))
         t0 = time.time()
         el0 = time.time()
         try:

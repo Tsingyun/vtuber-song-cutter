@@ -120,6 +120,13 @@ OUT_VCODEC = "h264_nvenc"          # H.264 编码器：NVENC 硬编（实测与 
 DEFAULT_PAGES = 2                  # 未显式指定 --pages、也未开 --auto-pages 时的默认档（保持历史行为 P=2）
 OUT_PAGES = DEFAULT_PAGES          # 并行渲染实例数（端到端实测：P=3 与编码进程互拖仅 13 fps，P=2 两阶段 9.2 min 最优）
 
+# ---- 结尾渐隐（2026-12-03）----
+# 旧片收得太硬：唱完最后一字画面直接停住，观感像被掐断。现在在歌曲结束前
+# FADE_SEC 开始压暗，歌末落在全黑，再保持 TAIL_SEC 黑场收尾。
+# ⚠ 只加**画面**帧（音轨由混流侧 apad 补静音），音频内容一秒都不动。
+FADE_SEC = 2.6                     # 渐隐时长（秒）：在「歌曲真正结束」之前启动
+TAIL_SEC = 0.7                     # 渐隐完成后的纯黑保持（秒）
+
 # ── 渲染磁盘治理（2026-10-08）────────────────────────────────────────────
 # 4K60 toBlob q0.98 实测 **2.03~2.12 MB/帧**（双源互证：残留 mjpeg 按 JPEG SOI 计数 /
 # 渲染日志 recvBytes）。取 2.2 留 HTTP+流控开销余量。
@@ -1380,6 +1387,65 @@ def _live_track(src, cs, ce, workdir, title=""):
     except (OSError, ValueError):
         pass
     return out
+
+
+def resolve_album(workdir, title, artist, sid, seg):
+    """画面左下角的「专辑 / 发行年份」：segments 显式标注 > 网易云原曲专辑 > 不显示。
+
+    取值顺序的理由（RULES §178）：
+      ① segments 里手写的 `album` / `album_year` 是**人工核实过**的资料，优先级最高
+         （画面标原唱、但网易云只有翻唱版时，只能靠这一条把正确专辑钉死）；
+      ② 否则用 match_ref 命中的 sid 去查网易云专辑：sid 是在歌手硬校验**之后**才
+         保留的候选，因此是原唱版条目（翻唱版候选已被过滤掉）；拿不到 sid（网易云
+         无原唱、或原曲非免费下载失败）就**什么都不显示**，绝不拿翻唱版的专辑充数；
+      ③ 两者都没有 → 返回 (None, None)，渲染器不画这一行（宁缺毋滥，绝不编造）。
+
+    返回 (album_name|None, year|None)，两者可独立缺失。
+    """
+    _a = str(seg.get("album") or "").strip()
+    _y = seg.get("album_year")
+    try:
+        _y = int(_y) if _y not in (None, "") else None
+    except (TypeError, ValueError):
+        _y = None
+    if _a or _y:
+        return (_a or None), _y
+    if not sid:
+        return None, None
+    _key = sanitize("%s_%s" % (title or "", artist or ""))[:60] or "album"
+    _cache = os.path.join(workdir, "_media_cache", "_album_%s.json" % _key)
+    rec = None
+    if os.path.exists(_cache):
+        try:
+            with io.open(_cache, "r", encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            rec = None
+    if rec is None:
+        try:
+            from songcut import lyrics_sync as LS
+            rec = LS.Netease().album_info(sid) or {"album": None, "year": None}
+        except Exception as e:                       # noqa: BLE001
+            log("  ⚠ 专辑信息查询失败（%s）→ 画面不显示专辑行" % (str(e) or repr(e))[:80])
+            return None, None
+        try:
+            os.makedirs(os.path.dirname(_cache), exist_ok=True)
+            with io.open(_cache, "w", encoding="utf-8", newline="") as f:
+                f.write(json.dumps(rec, ensure_ascii=False))
+        except OSError:
+            pass
+    _a2 = str((rec or {}).get("album") or "").strip() or None
+    _y2 = (rec or {}).get("year")
+    try:
+        _y2 = int(_y2) if _y2 else None
+    except (TypeError, ValueError):
+        _y2 = None
+    if _a2 or _y2:
+        log("  专辑信息：%s %s（网易云原曲元数据）"
+            % (_a2 or "?", _y2 or ""))
+    else:
+        log("  专辑信息：未确认 → 画面不显示专辑行")
+    return _a2, _y2
 
 
 def _live_trans(title, lrc_text, workdir):
@@ -2679,6 +2745,10 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     # ⚠ 中间产物不再落进 cuts/<date>/：与成片物理隔离，崩溃后一眼可辨、可整体清理
     render_tmp = os.path.join(render_tmp_dir(workdir, date),
                               os.path.basename(out_mp4) + ".render.mp4")
+    # 左下角档案标签（专辑 / 发行年）：segments 手写 > 网易云原曲专辑 > 不显示
+    _album, _album_year = resolve_album(
+        workdir, seg["title_guess"], artist,
+        (_ref_info or {}).get("sid") if (_ref_info or {}).get("ok") else None, seg)
     job = {
         "playerDir": _PLAYER_DIR,
         "page": PLAYER_PAGE,
@@ -2691,6 +2761,8 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         "producer": seg.get("producer") or "",         # P 主（术力口曲必填，非术力口留空）
         "tags": tags,
         "note": seg.get("note") or "",              # 歌曲注释（segments JSON 的 note 字段）
+        "album": _album,                            # 左下角档案标签：专辑名（可能 None）
+        "albumYear": _album_year,                   # 左下角档案标签：发行年份（可能 None）
         "footerLeft": footer_left_text(),          # 左下角档案号（<前缀>·P.N）
         "footerRight": date,
         "badge": CFG.path("streamer", "badge", default="") or "",   # 刊眉带品牌签名
@@ -2735,6 +2807,12 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         # ⚠ 它会让成片比「切点跨度 + head_pad」多 cover_sec 秒，混流与 QC 都必须知道，
         # 否则 A02 直接报 BLOCK（音频比期望长 3s）。
         job["cover_sec"] = float(os.environ.get("SONGCUT_COVER_SEC") or 3.0)
+        # 结尾纯黑保持（秒）：画面在歌曲结束前 2.6s 开始渐隐（渐隐在渲染器里做），
+        # 歌末落在全黑，再保持这么长的黑场收尾。它只加**画面**帧，音轨不动
+        # （混流侧 apad 补静音），所以成片比「切点跨度 + cover」多 tail_sec。
+        job["tail_sec"] = float(os.environ.get("SONGCUT_TAIL_SEC") or TAIL_SEC)
+        # 渐隐时长（秒，歌末前启动）：渲染器只吃这个数，不再自己写死一份
+        job["fade_sec"] = float(os.environ.get("SONGCUT_FADE_SEC") or FADE_SEC)
         job["title_zh"] = seg.get("title_zh") or ""
         log("  画面层：源 %s @ %.2fs｜轨迹 %s｜译文 %s"
             % (os.path.basename(src), cs,
@@ -2760,8 +2838,10 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     # 5. 混流：渲染画面 + MP3 音轨 → 最终 MP4（视频流直拷，音轨 AAC 重编码）
     # 片头封面期间必须完全静音：画面比音轨长 cover_sec 秒，所以要给音轨在**前面**补等长
     # 静音。补完再 apad，否则 -shortest 会反过来把画面尾部截掉（音轨短 3s 就是 3s 黑尾）。
+    # 2026-12-03 起 apad 恒开：结尾渐隐后还有 tail_sec 的纯黑保持（画面比音轨长），
+    # 没有 apad 时 -shortest 会把这截黑场吃掉；apad 只补**静音**，原音频内容不变。
     _cover = float(job.get("cover_sec") or 0.0)
-    _af = ["adelay=%d:all=1" % int(round(_cover * 1000)), "apad"] if _cover > 0.001 else []
+    _af = ([("adelay=%d:all=1" % int(round(_cover * 1000)))] if _cover > 0.001 else []) + ["apad"]
     rc, err = -1, ""
     try:
         rc, _, err = run([ffmpeg, "-y", "-v", "error", "-i", render_tmp, "-i", mux_audio,
@@ -2802,6 +2882,9 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     return {"lrc_path": lrc_snap, "lrc_src_path": src_snap,
             "cut_start": cs, "cut_end": ce, "head_pad": round(head_pad, 3),
             "cover_sec": round(float(job.get("cover_sec") or 0.0), 3),
+            "tail_sec": round(float(job.get("tail_sec") or 0.0), 3),
+            "fade_sec": round(float(job.get("fade_sec") or 0.0), 3),
+            "album": _album, "album_year": _album_year,
             "timeline_offset_s": (round(tl_offset, 2) if tl_offset is not None else None),
             "orig_duration_s": (round(linfo["netease_duration_ms"] / 1000.0, 1)
                                 if linfo.get("netease_duration_ms") else None),
@@ -3182,8 +3265,10 @@ def main():
             if ref_extra:
                 # cover_sec 必须算进来：片头封面 3s 是**画面独有**的，成片时长 =
                 # 切点跨度 + head_pad + cover_sec。漏了它每首都会误报「时长偏差超 1.5s」（§166.4）。
+                # tail_sec 同理：结尾黑场也是画面独有的（§178）。
                 want = (ref_extra["cut_end"] - ref_extra["cut_start"]
-                        + ref_extra.get("head_pad", 0) + ref_extra.get("cover_sec", 0))
+                        + ref_extra.get("head_pad", 0) + ref_extra.get("cover_sec", 0)
+                        + ref_extra.get("tail_sec", 0))
                 if abs(specs["duration"] - want) > 1.5:
                     ok = False
                     log("  ⚠ 成片时长 %.2fs 与音频 %.2fs 偏差超 1.5s" % (specs["duration"], want))
