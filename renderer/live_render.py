@@ -88,15 +88,22 @@ COVER_SEC = 3.0                     # 片头封面的默认时长（秒，静音
 TITLE_PX = 74.0
 LABEL_PX = 11.5
 CLOCK_PX = 25.0
-# 左下角署名的行位（精灵 y，设计坐标）。底栏下沿紧挨进度条(y=1032)：
-# 11.5px 精灵 h≈27.5、内含 8px 内边距 → 墨迹区间 [y+8, y+19.5]，vocal 行墨迹底
-# 1012.5，距条 19.5px。
-# 2026-12-03 二改：专辑/发行**不许再往下堆**——纵向第三、四行会把整块压到进度条上，
-# 所以改成横排在 vocal 行右侧（见 FOOT_META_GAP / FOOT_META_ROW_Y）。
-FOOT_ARTIST_Y = 972.0
-FOOT_VOCAL_Y = 993.0
-FOOT_META_GAP = 34.0     # vocal 墨迹右缘 → 第一个档案字段的间距（分组：署名 | 资料）
-FOOT_META_GAP_IN = 20.0  # 档案字段之间（专辑 ↔ 发行）的间距
+# ---- 左下角署名 + 档案块（2026-12-03 三改：改「基线口径」+ 间距走 7px 网格）----
+# 旧版用 text_mask（按 ink bbox 裁画布）再把精灵左上角钉在同一个 y —— 各段画布高度
+# 随内容浮动，「发行」墨迹底 18.5 而「2011」只有 16.0，同一行里数字基线上浮 2.5 设计px
+# （4K = 5px），肉眼就是「年份没坐在同一条线上」。改用 em_mask（固定 em 框、基线钉死
+# 在 pad+asc）后，所有段 base 恒为 21.5，一列字只有一条基线。
+#
+# 行位改成**基线**坐标：底栏下沿紧挨进度条(y=1032)。vocal 墨迹底 = base+0.5 = 1011.5，
+# 距条 20.5px；行距 21（与原版视觉位置逐像素一致，只是不再漂）。
+FOOT_X = 98.0            # 底栏左缘（歌名与三行小字共用同一条缩进线）
+FOOT_ARTIST_BASE = 990.0
+FOOT_VOCAL_BASE = 1011.0
+# 间距统一为 7px 网格：标签↔值 7（1 格）、字段↔字段 21（3 格）、分组↔分组 35（5 格）。
+# 三级都能被 7 整除 → 整行读起来是「同一把尺子」量出来的，不是随手留白。
+FOOT_META_GAP = 35.0     # vocal 墨迹右缘 → 第一个档案字段（分组：署名 | 资料）
+FOOT_META_GAP_IN = 21.0  # 档案字段之间（专辑 ↔ 发行）
+FOOT_META_GAP_LV = 7.0   # 标签 ↔ 值
 # 结尾渐隐：歌末前 FADE_SEC 起淡到全黑，随后保持 TAIL_SEC 纯黑（与 song_cutter 同步）
 FADE_SEC = 2.6
 TAIL_SEC = 0.7
@@ -206,6 +213,20 @@ float vnoise(vec2 p){
     return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), fr.x),
                mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), fr.x), fr.y);
 }
+/* 4x4 Bayer 有序抖动矩阵：值域 [-0.5, +0.5)，单位是「输出码值」。
+   用有序抖动而不是白噪声，是因为它把 1 个量化台阶的跳变摊成 16 级空间图案，
+   缩放到 1080p 观看时被平均掉，色带就消失了；白噪声要同样效果得加大幅度，
+   编码器又会当细节抹平。矩阵图案固定 → 不会逐帧闪。 */
+float bayer4(vec2 px){
+    int x = int(mod(px.x, 4.0));
+    int y = int(mod(px.y, 4.0));
+    const float m[16] = float[16](
+         0.0,  8.0,  2.0, 10.0,
+        12.0,  4.0, 14.0,  6.0,
+         3.0, 11.0,  1.0,  9.0,
+        15.0,  7.0, 13.0,  5.0);
+    return (m[y * 4 + x] + 0.5) / 16.0 - 0.5;
+}
 void main(){
     vec2 p = v_uv;
     /* 环境色由 FS_AMB 单独算好（6 点平均 + 时间平滑），这里只取最终结果。
@@ -228,7 +249,10 @@ void main(){
     // 上亮下暗。**不能用 smoothstep**：它两端导数为 0，顶部/底部各有上百行亮度不动，
     // 8bit 量化后就是一条同色横带（实测最长 176 行 = 52 屏幕像素高，满屏可见）。
     // 线性曲线导数处处非零，台阶均匀摊到全屏（§179）。
-    field *= mix(1.32, 0.54, clamp(p.y, 0.0, 1.0));
+    // 再给一个 5% 的斜向分量：等亮度线从水平变成 2.9° 斜线 —— 水平条带在方形画面上
+    // 最容易被读成「色带」，一斜就散掉了（人眼对斜向渐变的容差高得多）。
+    float gy = clamp(p.y + 0.05 * (p.x - 0.5), 0.0, 1.0);
+    field *= mix(1.32, 0.54, gy);
 
     // 接缝溢光：人物那侧的光往歌词区洇过来 → 两块区域不是「板上钉板」拼的
     float sx = (p.x - 0.565) / 0.20;
@@ -238,22 +262,44 @@ void main(){
     vec2 g = (p - vec2(0.775, 0.325)) * vec2(1.0 / 0.34, 1.0 / 0.30);
     field += amb * 0.080 * exp(-dot(g, g) * 2.1);
 
-    // 右缘收暗：画面要有边界，但不用画线
-    field *= mix(1.0, 0.74, smoothstep(0.86, 1.0, p.x));
+    // 右缘收暗：画面要有边界，但不用画线。**同样避开 smoothstep** —— 它在那 14% 宽度里
+    // 也会压出上百行同色（和垂直渐变同一个病），改线性即可。
+    field *= mix(1.0, 0.74, clamp((p.x - 0.86) / 0.14, 0.0, 1.0));
 
     // 歌词列的磨砂底：从接缝左侧就开始往 field 过渡，到 0.58(=1114) 已经完全落在
     // 深色磨砂区里 —— 高亮行（含前缀横条 1066 起）不会压到人物头发/肩膀的高光上（§167）。
     vec3 col = mix(left, field, smoothstep(0.26, 0.58, p.x));
 
-    /* ---- 抖动：拆成「细颗粒」+「低频纹理」两层（§179）
-       细颗粒：2 屏幕像素级、图案**固定不随时间变**。旧版是逐帧白噪声 —— 看着沙沙闪，
-       而 1 个码值的随机噪声在 H.264 平坦区会被量化整个抹掉，力气白费。
-       低频纹理：格子约 40 设计像素、以 0.004/帧 极慢漂移。它才是打断上百行宽色带的
-       那一层：低频能量编码器留得住，肉眼只会当成画面的做旧颗粒，不会读成"闪"。 */
-    float dn = hash21(floor(v_uv * u_res * 0.5)) - 0.5;
-    float ln = vnoise(v_uv * vec2(24.0, 27.0) + vec2(0.0, u_frame * 0.004)) - 0.5;
-    col += dn * 0.0022 + ln * 0.0110;
-    f_color = vec4(col, 1.0);
+    /* 色度压到接近中性（§179 三改）：这块背景本来就只有 1~2 码值的色度差（几乎无彩），
+       但 2 码值在 8bit + 4:2:0 下就是两三条 300 行宽的色带 —— 断层的落点就在这儿。
+       压到 1 码值以内，色度就没有「断层」可言；保留 40% 让画面仍是冷调而不是死灰。 */
+    float cl = dot(col, vec3(0.299, 0.587, 0.114));
+    col = mix(vec3(cl), col, 0.40);
+
+    /* ---- 抖动：亮度一层 + 色度一层（§179 三改）
+       实测旧成片右栏纯背景：亮度 17 级（最长平台 196 行），但 Cb 只有 2 级、Cr 只有 3 级，
+       最长平台 668 / 360 行 —— **观众看到的「色彩断层」主体是色度，不是亮度**。
+       暗场背景本身几乎无彩（Cb 127~128、Cr 130~132），跨度就 1~2 码值，8bit 量化后
+       必然只剩两三条 300 行宽的色带；而旧版加的是三通道**同量**灰度抖动，对色度
+       恰好完全抵消（dCb = -0.169dR - 0.331dG + 0.5dB，三通道同量时和为 0），白做。
+
+       所以分两层：
+         ① 亮度：Bayer 4x4 有序抖动，频率 1 输出像素，±0.5 码值。台阶边界被摊成棋盘，
+            缩到 1080p 观看时平均成连续灰度；图案固定不随时间变，不会闪。
+         ② 色度：R / B 各自独立抖，且格子对齐 4:2:0 的 2x2 色度样本 —— 下采样不会把
+            抖动平均掉，±0.5 码值完整传到 Cb/Cr 平面，1~2 码值的跨度立刻就连续了。 */
+    vec2 px = v_uv * u_res * 2.0;            // 输出像素网格（1 格 = 1 输出 px）
+    float bd = bayer4(px) * (1.0 / 255.0);
+    vec2 cp = floor(v_uv * u_res);           // 2x2 输出 px = 一个色度样本
+    float cb = hash21(cp) - 0.5;
+    float cr = hash21(cp + vec2(91.7, 43.3)) - 0.5;
+    col.b += cb * (2.0 / 255.0);             // ±0.5 码值进 Cb（dB 的 0.5 倍）
+    col.r += cr * (4.0 / 255.0);             // ±1 码值进 Cr（色度编码衰减一半，要加一倍）
+    // 极轻的低频扰动：只为打断编码器在平坦区可能形成的块状，幅度压到几乎不可见。
+    // 上一版给到 ±0.64 码值时，拉高对比能看到明显云雾斑 —— 那比色带更像"脏"。
+    float ln = vnoise(v_uv * vec2(160.0, 90.0) + vec2(0.0, u_frame * 0.004)) - 0.5;
+    col += bd + ln * 0.0018;
+    f_color = vec4(clamp(col, 0.0, 1.0), 1.0);
 }
 """
 
@@ -720,8 +766,8 @@ class LiveRenderer:
         # 固定文案
         # 底栏歌名与歌词同一套粗体，整片只有一个「字体声音」
         self.tex_title = self._label(self.job.get("title") or "", self.body_font, TITLE_PX, 800, 16)
-        self.tex_artist = self._label(self._artist_line(), self.sans, LABEL_PX, 300, 8)
-        self.tex_vocal = self._label(self._vocal_line(), self.sans, LABEL_PX, 300, 8)
+        self.tex_artist = self._label_b(self._artist_line(), self.sans, LABEL_PX, 300)
+        self.tex_vocal = self._label_b(self._vocal_line(), self.sans, LABEL_PX, 300)
         self.tex_clock = self._label("00:00", self.sans, CLOCK_PX, 400, 8)
         self.tex_total = self._label(self._fmt_dur(self.duration), self.sans, CLOCK_PX * 0.66, 300, 8)
         # 左下角档案标签：专辑 / 发行年，**横排**在 vocal 行右侧（缺一项只画一项，
@@ -733,7 +779,8 @@ class LiveRenderer:
             _meta.append(("专辑", "《%s》" % _alb))
         if _ayr:
             _meta.append(("发行", str(_ayr)))
-        self.tex_meta = (self._credit_line(_meta, gap_pair=FOOT_META_GAP_IN)
+        self.tex_meta = (self._credit_line(_meta, gap_lv=FOOT_META_GAP_LV,
+                                           gap_pair=FOOT_META_GAP_IN)
                          if _meta else None)
         self.tex_head = self._build_head()
         log("[live] 歌词纹理 %d 行（%.1fs）" % (len(self.sprites), time.time() - t0))
@@ -744,7 +791,29 @@ class LiveRenderer:
         img, w, h, _ = text_mask(text, kind, px, weight, pad=pad, ss=2.0)
         return {"tex": self._upload(img), "w": w, "h": h}
 
-    def _credit_line(self, pairs, gap_lv=6.0, gap_pair=24.0):
+    def _label_b(self, text, kind, px, weight, pad=8.0):
+        """em 框版本的小标签：画布高度恒定、基线固定，且带**墨迹边缘**坐标。
+
+        与 `_label` 的区别有两处：
+          ① 裁切口径：text_mask 按 ink bbox 裁，每段框高不同，左上角对齐时基线会漂
+             （「2011」比「发行」高 2.5 设计px）；em_mask 的框高/基线位置与文字内容无关。
+          ② 返回 `ink_l` / `ink_r`（墨迹左/右缘相对精灵左上角）。**排版必须用这两个数，
+             不能用字宽**：`《》` 这类全角标点自带 3~4px 侧边空白，按字宽累加时
+             「《仰望》」前的间隙会变成 13.5、「发行」前变成 28.5 —— 设定 7 和 21 全失准。
+        """
+        if not text:
+            return None
+        img, w, h, _, base, asc, em = em_mask(text, kind, px, weight, pad=pad, ss=2.0)
+        arr = np.asarray(img)
+        cols = np.where(arr.max(axis=0) > 8)[0]
+        if len(cols):
+            ink_l, ink_r = cols.min() / 2.0, cols.max() / 2.0 + 0.5
+        else:
+            ink_l = ink_r = pad
+        return {"tex": self._upload(img), "w": w, "h": h, "base": base,
+                "em": em, "ink_l": ink_l, "ink_r": ink_r}
+
+    def _credit_line(self, pairs, gap_lv=7.0, gap_pair=21.0):
         """档案标签行：一组「标签 + 值」，标签压暗、值抬亮（唱片内页的字段感）。
 
         返回 [{s:精灵, x:相对偏移, a:alpha}]，x 已经按「去内边距后的墨迹右缘」累加，
@@ -757,11 +826,13 @@ class LiveRenderer:
                                              (val, 400, 0.62, gap_pair)):
                 if not text:
                     continue
-                s = self._label(text, self.sans, LABEL_PX, weight, 8)
+                s = self._label_b(text, self.sans, LABEL_PX, weight)
                 if not s:
                     continue
-                parts.append({"s": s, "x": cx - 8.0, "a": alpha})
-                cx += (s["w"] - 16.0) + gap
+                # x 是「精灵左上角」= 目标墨迹左缘 − 该精灵自己的左侧墨迹偏移。
+                # 用 ink 而不是字宽，标点自带的全角空白才不会偷偷撑开间隙。
+                parts.append({"s": s, "x": cx - s["ink_l"], "a": alpha})
+                cx += (s["ink_r"] - s["ink_l"]) + gap
         return parts or None
 
     def _label_tracked(self, text, kind, px, weight, track=0.0, pad=8.0, ss=2.0):
@@ -1010,6 +1081,10 @@ class LiveRenderer:
              "-r", str(self.fps), "-i", "pipe:0",
              "-vf", "vflip",
              "-c:v", "h264_nvenc", "-preset", self.preset, "-tune", "hq",
+             # spatial-aq：把码率从「高方差区」匀一点给「低方差平坦区」。背景是一整块
+             # 暗场渐变（方差极低），不开 AQ 时编码器会把它当成"不值得花码率"的区域，
+             # 直接量化成一块块同色 —— 着色器里的抖动加得再对，也会在这一步被抹平。
+             "-spatial-aq", "1", "-aq-strength", "12", "-temporal-aq", "1",
              "-b:v", str(self.bitrate), "-maxrate", str(int(self.bitrate * 1.03)),
              "-bufsize", str(int(self.bitrate * 2)), "-rc", "cbr",
              "-profile:v", "high", "-level", "5.2", "-pix_fmt", "yuv420p",
@@ -1199,11 +1274,15 @@ class LiveRenderer:
                 self._draw_tex(tex_info, x + dx, y + dy, w, h, (0.0, 0.0, 0.0, a))
         self._draw_tex(tex_info, x, y, w, h, color)
 
-    def _draw_credit(self, parts, x, y):
-        """把 `_credit_line` 造好的一组标签按基线铺出去（叠同一圈投影）。"""
+    def _draw_credit(self, parts, x, base_y):
+        """把 `_credit_line` 造好的一组标签按**基线**铺出去（叠同一圈投影）。
+
+        `base_y` 是基线，不是精灵顶：每个精灵的 base 都在 em 框内的同一位置，
+        所以这里统一上推 base 得到精灵左上角 —— 「发行」与「2011」才会落在同一条线上。
+        """
         for p in parts or ():
             s = p["s"]
-            self._tex_shadowed(s, x + p["x"], y, s["w"], s["h"],
+            self._tex_shadowed(s, x + p["x"], base_y - s["base"], s["w"], s["h"],
                                (INK[0], INK[1], INK[2], p["a"]),
                                rings=((1.4, 0.22), (2.8, 0.09)))
 
@@ -1503,25 +1582,32 @@ class LiveRenderer:
 
     def _draw_footer(self, t):
         # 歌名（带柔和投影，见 _tex_shadowed：曲名贴在实况画面上，不加阴影会和亮背景糊在一起）
+        # x 要减掉**本精灵自己的**内边距：歌名用 pad=16 的 text_mask，墨迹左缘在 x+16，
+        # 而下面两行小字各有各的 ink_l —— 三者统一补偿到同一条「墨迹竖线」(FOOT_X+8)，
+        # 否则歌名会整体右移 8 设计px（4K = 16px），一列字看着没站齐（§178 三改）。
         if self.tex_title:
             s = self.tex_title
-            self._tex_shadowed(s, 96, 846, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.96))
+            self._tex_shadowed(s, FOOT_X + 8.0 - 16.0, 846, s["w"], s["h"],
+                               (INK[0], INK[1], INK[2], 0.96))
         if self.tex_artist:
             s = self.tex_artist
-            self._tex_shadowed(s, 98, FOOT_ARTIST_Y, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.66),
+            # x 减掉该精灵自己的左侧墨迹偏移 → 墨迹左缘恒为 FOOT_X+8，与歌名同一竖线
+            self._tex_shadowed(s, FOOT_X + 8.0 - s["ink_l"], FOOT_ARTIST_BASE - s["base"],
+                               s["w"], s["h"], (INK[0], INK[1], INK[2], 0.66),
                                rings=((1.6, 0.32), (3.4, 0.13)))
         if self.tex_vocal:
             s = self.tex_vocal
-            self._tex_shadowed(s, 98, FOOT_VOCAL_Y, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.50),
+            self._tex_shadowed(s, FOOT_X + 8.0 - s["ink_l"], FOOT_VOCAL_BASE - s["base"],
+                               s["w"], s["h"], (INK[0], INK[1], INK[2], 0.50),
                                rings=((1.6, 0.28), (3.2, 0.11)))
-        # 专辑 / 发行年：横排在 vocal 行右侧同一条基线上（§178 二改）。
-        # 起点 = vocal 墨迹右缘 + 间距；`_credit_line` 的 part x 是相对「墨迹原点」，
-        # 所以这里直接给墨迹起点，不要再 ±8（vocal 精灵自带 8px 内边距，w-8 才是墨迹右缘）。
+        # 专辑 / 发行年：横排在 vocal 行右侧、共用同一条基线（§178 二改）。
+        # 起点取 vocal 的**墨迹右缘**（不是字宽右缘）：`_credit_line` 的 part x 已经
+        # 归一化到「墨迹原点」，所以这里给的必须是墨迹坐标，否则开头的 bearing 会加进间隙。
         if self.tex_meta:
-            _mvx = 98.0
+            _mvx = FOOT_X + 8.0
             if self.tex_vocal:
-                _mvx = 98.0 + self.tex_vocal["w"] - 8.0 + FOOT_META_GAP
-            self._draw_credit(self.tex_meta, _mvx, FOOT_VOCAL_Y)
+                _mvx = FOOT_X + self.tex_vocal["ink_r"] + FOOT_META_GAP
+            self._draw_credit(self.tex_meta, _mvx, FOOT_VOCAL_BASE)
         # 时间（每帧都在变：按「秒」缓存纹理，最多 400 张，杜绝每帧新建纹理）
         cur = self._fmt_dur(max(0.0, t - self.head_pad))
         s = self._clock.get(cur)
