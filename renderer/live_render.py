@@ -88,18 +88,21 @@ COVER_SEC = 3.0                     # 片头封面的默认时长（秒，静音
 TITLE_PX = 74.0
 LABEL_PX = 11.5
 CLOCK_PX = 25.0
-# 左下角档案块的行位（精灵 y，设计坐标）。原版只有 original(972)/vocal(993) 两行；
-# 2026-12-03 加「专辑 / 发行」两行后整块上移、行距由 21 收到 19：底栏下沿紧挨
-# 进度条(y=1032)，按原行距排第四行会把墨迹压到条上（实测重叠 6.5px）。
-# 11.5px 精灵 h≈27.5、内含 8px 内边距 → 墨迹区间 [y+8, y+19.5]；此刻末行底 1022.5，
-# 距条 9.5px，既不像贴边也不会看着悬空。
-FOOT_ARTIST_Y = 946.0
-FOOT_VOCAL_Y = 965.0
-FOOT_ALBUM_Y = 984.0
-FOOT_YEAR_Y = 1003.0
+# 左下角署名的行位（精灵 y，设计坐标）。底栏下沿紧挨进度条(y=1032)：
+# 11.5px 精灵 h≈27.5、内含 8px 内边距 → 墨迹区间 [y+8, y+19.5]，vocal 行墨迹底
+# 1012.5，距条 19.5px。
+# 2026-12-03 二改：专辑/发行**不许再往下堆**——纵向第三、四行会把整块压到进度条上，
+# 所以改成横排在 vocal 行右侧（见 FOOT_META_GAP / FOOT_META_ROW_Y）。
+FOOT_ARTIST_Y = 972.0
+FOOT_VOCAL_Y = 993.0
+FOOT_META_GAP = 34.0     # vocal 墨迹右缘 → 第一个档案字段的间距（分组：署名 | 资料）
+FOOT_META_GAP_IN = 20.0  # 档案字段之间（专辑 ↔ 发行）的间距
 # 结尾渐隐：歌末前 FADE_SEC 起淡到全黑，随后保持 TAIL_SEC 纯黑（与 song_cutter 同步）
 FADE_SEC = 2.6
 TAIL_SEC = 0.7
+# 环境色时间平滑系数（EMA，每帧）。0.06 → 时间常数约 17 帧 ≈ 0.28s：
+# 逐帧抖动被压平，换场景仍跟得上。调大＝更"粘"，调小＝退回逐帧闪（§179）
+AMB_SMOOTH_K = 0.06
 
 INK = (242 / 255.0, 236 / 255.0, 230 / 255.0)
 ACCENT = (232 / 255.0, 164 / 255.0, 182 / 255.0)
@@ -160,15 +163,14 @@ void main(){
 }
 """
 
-FS_BG = """
+FS_AMB = """
 #version 330
 in vec2 v_uv;
 out vec4 f_color;
 uniform sampler2D u_bg;
-uniform vec2 u_res;
-uniform float u_frame;
+uniform sampler2D u_prev;
+uniform float u_k;
 void main(){
-    vec2 p = v_uv;
     /* 环境色：96x54 的源帧上取 6 个固定点做平均，得到这一帧的整体色调。
        只取「色」不取「形」——人形亮斑不会被放大成鬼影（那是旧版的硬伤）。 */
     vec3 a = texture(u_bg, vec2(0.14, 0.18)).rgb;
@@ -177,7 +179,38 @@ void main(){
     vec3 d = texture(u_bg, vec2(0.14, 0.82)).rgb;
     vec3 e = texture(u_bg, vec2(0.50, 0.78)).rgb;
     vec3 f = texture(u_bg, vec2(0.86, 0.82)).rgb;
-    vec3 amb = (a + b + c1 + d + e + f) / 6.0;
+    vec3 raw = (a + b + c1 + d + e + f) / 6.0;
+    /* 时间平滑（EMA 一阶低通）：raw 逐帧都在变，源画面一动整块背景的亮度/色相就跳
+       一档；而这块色是**满屏大面积**铺开的，逐帧跳动在大屏上就是「背景在闪」。
+       u_k 取 0.06 → 时间常数约 17 帧(0.28s)：逐帧抖动被压平，换场景仍跟得上（§179）。 */
+    vec3 prev = texture(u_prev, vec2(0.5)).rgb;
+    f_color = vec4(mix(prev, raw, clamp(u_k, 0.0, 1.0)), 1.0);
+}
+"""
+
+FS_BG = """
+#version 330
+in vec2 v_uv;
+out vec4 f_color;
+uniform sampler2D u_amb;
+uniform vec2 u_res;
+uniform float u_frame;
+float hash21(vec2 p){
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+float vnoise(vec2 p){
+    vec2 i = floor(p), fr = fract(p);
+    fr = fr * fr * (3.0 - 2.0 * fr);
+    return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), fr.x),
+               mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), fr.x), fr.y);
+}
+void main(){
+    vec2 p = v_uv;
+    /* 环境色由 FS_AMB 单独算好（6 点平均 + 时间平滑），这里只取最终结果。
+       逐帧平均的原始值会让整块背景的亮度/色相每帧跳一档 —— 满屏大面积铺开就是「在闪」。 */
+    vec3 amb = texture(u_amb, vec2(0.5)).rgb;
     float lum = dot(amb, vec3(0.299, 0.587, 0.114));
     amb = clamp(mix(vec3(lum), amb, 1.45), vec3(0.0), vec3(1.0));   // 提饱和：色要站得住
 
@@ -192,7 +225,10 @@ void main(){
     vec3 field = amb;
     float fl = max(0.02, dot(field, vec3(0.299, 0.587, 0.114)));
     field = field * (0.112 / fl);
-    field *= mix(1.32, 0.54, smoothstep(0.0, 1.0, p.y));          // 上亮下暗
+    // 上亮下暗。**不能用 smoothstep**：它两端导数为 0，顶部/底部各有上百行亮度不动，
+    // 8bit 量化后就是一条同色横带（实测最长 176 行 = 52 屏幕像素高，满屏可见）。
+    // 线性曲线导数处处非零，台阶均匀摊到全屏（§179）。
+    field *= mix(1.32, 0.54, clamp(p.y, 0.0, 1.0));
 
     // 接缝溢光：人物那侧的光往歌词区洇过来 → 两块区域不是「板上钉板」拼的
     float sx = (p.x - 0.565) / 0.20;
@@ -209,9 +245,14 @@ void main(){
     // 深色磨砂区里 —— 高亮行（含前缀横条 1066 起）不会压到人物头发/肩膀的高光上（§167）。
     vec3 col = mix(left, field, smoothstep(0.26, 0.58, p.x));
 
-    // 极轻颗粒（材质层：让大面积渐变不出现色带）
-    float hn = fract(sin(dot(v_uv * u_res, vec2(12.9898, 78.233)) + u_frame * 3.7) * 43758.5453);
-    col += (hn - 0.5) * 0.010;
+    /* ---- 抖动：拆成「细颗粒」+「低频纹理」两层（§179）
+       细颗粒：2 屏幕像素级、图案**固定不随时间变**。旧版是逐帧白噪声 —— 看着沙沙闪，
+       而 1 个码值的随机噪声在 H.264 平坦区会被量化整个抹掉，力气白费。
+       低频纹理：格子约 40 设计像素、以 0.004/帧 极慢漂移。它才是打断上百行宽色带的
+       那一层：低频能量编码器留得住，肉眼只会当成画面的做旧颗粒，不会读成"闪"。 */
+    float dn = hash21(floor(v_uv * u_res * 0.5)) - 0.5;
+    float ln = vnoise(v_uv * vec2(24.0, 27.0) + vec2(0.0, u_frame * 0.004)) - 0.5;
+    col += dn * 0.0022 + ln * 0.0110;
     f_color = vec4(col, 1.0);
 }
 """
@@ -561,6 +602,7 @@ class LiveRenderer:
         self.ctx = moderngl.create_standalone_context(require=330)
         log("[live] %s | %s" % (self.ctx.info["GL_RENDERER"], self.ctx.info["GL_VERSION"]))
         self.p_bg = self.ctx.program(vertex_shader=VS, fragment_shader=FS_BG)
+        self.p_amb = self.ctx.program(vertex_shader=VS, fragment_shader=FS_AMB)
         self.p_small = self.ctx.program(vertex_shader=VS, fragment_shader=FS_SMALL)
         self.p_vid = self.ctx.program(vertex_shader=VS, fragment_shader=FS_VID)
         self.p_txt = self.ctx.program(vertex_shader=VS, fragment_shader=FS_TXT)
@@ -569,14 +611,16 @@ class LiveRenderer:
 
         self.vbo = {}
         self.vao = {}
-        for name, prog in (("bg", self.p_bg), ("vid", self.p_vid),
+        for name, prog in (("bg", self.p_bg), ("amb", self.p_amb), ("vid", self.p_vid),
                            ("txt", self.p_txt), ("sol", self.p_sol),
                            ("img", self.p_img), ("small", self.p_small)):
             buf = self.ctx.buffer(reserve=6 * 4 * 4, dynamic=True)
             self.vbo[name] = buf
-            # FS_SOLID 不采样纹理，in_uv 会被着色器优化掉，不能按 4 分量绑定
-            fmt = "2f" if name == "sol" else "2f 2f"
-            attribs = ["in_pos"] if name == "sol" else ["in_pos", "in_uv"]
+            # FS_SOLID / FS_AMB 不采样纹理，in_uv 会被着色器优化掉，不能按 4 分量绑定
+            # （FS_AMB 只读 1x1 的固定 uv，整套 v_uv 都被优化没了 → 绑 in_uv 会 KeyError）
+            _pos_only = name in ("sol", "amb")
+            fmt = "2f" if _pos_only else "2f 2f"
+            attribs = ["in_pos"] if _pos_only else ["in_pos", "in_uv"]
             self.vao[name] = self.ctx.vertex_array(prog, [(buf, fmt, *attribs)])
 
         self.tex_y = self.ctx.texture((1920, 1080), 1)
@@ -588,7 +632,8 @@ class LiveRenderer:
 
         # u_res 是顶点着色器把设计坐标映射到 NDC 的唯一依据，四层都必须设；
         # 漏设会让 in_pos/0 变成 inf，图层静默消失（排查了半天）。
-        for prog in (self.p_bg, self.p_vid, self.p_txt, self.p_sol, self.p_img, self.p_small):
+        for prog in (self.p_bg, self.p_amb, self.p_vid, self.p_txt, self.p_sol,
+                     self.p_img, self.p_small):
             if "u_res" in prog:
                 prog["u_res"].value = (SW, SH)      # 设计坐标，与输出分辨率解耦
 
@@ -597,6 +642,17 @@ class LiveRenderer:
         self.tex_env.repeat_x = False
         self.tex_env.repeat_y = False
         self.fbo_env = self.ctx.framebuffer(color_attachments=[self.tex_env])
+
+        # 环境色的平滑结果：1x1 双缓冲（渲染到自己的纹理不能同时采样，必须 ping-pong）。
+        # 只在 GPU 内部搬运，没有回读，代价可忽略（§179）。
+        self.tex_amb = [self.ctx.texture((1, 1), 4), self.ctx.texture((1, 1), 4)]
+        for _t in self.tex_amb:
+            _t.filter = (moderngl.NEAREST, moderngl.NEAREST)
+            _t.repeat_x = False
+            _t.repeat_y = False
+        self.fbo_amb = [self.ctx.framebuffer(color_attachments=[_t]) for _t in self.tex_amb]
+        self._amb_i = 0
+        self._amb_ready = False
 
         self.tex_out = self.ctx.texture((self.W, self.H), 4)
         self.fbo = self.ctx.framebuffer(color_attachments=[self.tex_out])
@@ -668,15 +724,17 @@ class LiveRenderer:
         self.tex_vocal = self._label(self._vocal_line(), self.sans, LABEL_PX, 300, 8)
         self.tex_clock = self._label("00:00", self.sans, CLOCK_PX, 400, 8)
         self.tex_total = self._label(self._fmt_dur(self.duration), self.sans, CLOCK_PX * 0.66, 300, 8)
-        # 左下角档案标签：专辑一行、发行年一行（缺一项只画一项，都缺整块不出现，§178）。
-        # 1 组/行的写法与上面 original / vocal 同构 —— 底栏是一列字段，不是一句短语；
-        # 两组挤在同一行时「专辑《x》」与「发行 y」之间会空出 29px，读起来像断开的两个东西。
+        # 左下角档案标签：专辑 / 发行年，**横排**在 vocal 行右侧（缺一项只画一项，
+        # 都缺整块不出现，§178）。纵向第三、四行会把整块压到进度条上，横排则不占行高。
         _alb = (self.job.get("album") or "").strip()
         _ayr = self.job.get("albumYear")
-        self.tex_album = (self._credit_line([("专辑", "《%s》" % _alb)])
-                          if _alb else None)
-        self.tex_year = (self._credit_line([("发行", str(_ayr))])
-                         if _ayr else None)
+        _meta = []
+        if _alb:
+            _meta.append(("专辑", "《%s》" % _alb))
+        if _ayr:
+            _meta.append(("发行", str(_ayr)))
+        self.tex_meta = (self._credit_line(_meta, gap_pair=FOOT_META_GAP_IN)
+                         if _meta else None)
         self.tex_head = self._build_head()
         log("[live] 歌词纹理 %d 行（%.1fs）" % (len(self.sprites), time.time() - t0))
 
@@ -1079,8 +1137,28 @@ class LiveRenderer:
         return xs[0] + (xs[-1] + self.px * 0.6 - xs[0]) * f
 
     # ------------------------------------------------------------------
+    def _update_amb(self):
+        """96x54 环境帧 → 1 个像素的整体色调，并做时间平滑（§179）。
+
+        必须紧跟 `small` pass 之后、`bg` pass 之前调用：前者产出环境帧，
+        后者要读平滑结果。用双缓冲是因为渲染目标不能同时当采样源。
+        """
+        cur, nxt = self._amb_i, 1 - self._amb_i
+        self.fbo_amb[nxt].use()
+        self.ctx.clear(0.0, 0.0, 0.0, 1.0)
+        pa = self.p_amb
+        pa["u_bg"].value = 0
+        pa["u_prev"].value = 1
+        # 首帧没有历史可比，直接吃原值 —— 否则片头前 0.3s 背景会从纯黑里爬起来
+        pa["u_k"].value = 1.0 if not self._amb_ready else AMB_SMOOTH_K
+        self.tex_env.use(0)
+        self.tex_amb[cur].use(1)
+        self._quad("amb", 0, 0, SW, SH)
+        self._amb_i = nxt
+        self._amb_ready = True
+
     def _quad(self, name, x, y, w, h):
-        if name == "sol":
+        if name in ("sol", "amb"):
             arr = np.array([x, y, x + w, y, x, y + h,
                             x, y + h, x + w, y, x + w, y + h], dtype="f4")
         else:
@@ -1193,13 +1271,14 @@ class LiveRenderer:
         self.tex_y.use(0)
         self.tex_uv.use(1)
         self._quad("small", 0, 0, SW, SH)
+        self._update_amb()
 
         self.fbo.use()
         p = self.p_bg
-        p["u_bg"].value = 0
+        p["u_amb"].value = 0
         p["u_res"].value = (SW, SH)
         p["u_frame"].value = float(i)
-        self.tex_env.use(0)
+        self.tex_amb[self._amb_i].use(0)
         self._quad("bg", 0, 0, SW, SH)
 
         # ---- 人物：面部锚点 → 裁切窗口
@@ -1435,15 +1514,14 @@ class LiveRenderer:
             s = self.tex_vocal
             self._tex_shadowed(s, 98, FOOT_VOCAL_Y, s["w"], s["h"], (INK[0], INK[1], INK[2], 0.50),
                                rings=((1.6, 0.28), (3.2, 0.11)))
-        # 专辑 / 发行年：与上面两行同一套微型排版，标签更淡、值略亮 ——
-        # 「资料标签」不该和「署名」抢同一档存在感。
-        # 传 98+8 而不是 98：`_credit_line` 的 x 是「精灵左缘相对墨迹原点」的偏移
-        # （首个 part 带 -pad），而 98 是精灵左上角口径；不给回 8px 会整体左移一格，
-        # 四行的左缘就对不齐了。
-        if self.tex_album:
-            self._draw_credit(self.tex_album, 106.0, FOOT_ALBUM_Y)
-        if self.tex_year:
-            self._draw_credit(self.tex_year, 106.0, FOOT_YEAR_Y)
+        # 专辑 / 发行年：横排在 vocal 行右侧同一条基线上（§178 二改）。
+        # 起点 = vocal 墨迹右缘 + 间距；`_credit_line` 的 part x 是相对「墨迹原点」，
+        # 所以这里直接给墨迹起点，不要再 ±8（vocal 精灵自带 8px 内边距，w-8 才是墨迹右缘）。
+        if self.tex_meta:
+            _mvx = 98.0
+            if self.tex_vocal:
+                _mvx = 98.0 + self.tex_vocal["w"] - 8.0 + FOOT_META_GAP
+            self._draw_credit(self.tex_meta, _mvx, FOOT_VOCAL_Y)
         # 时间（每帧都在变：按「秒」缓存纹理，最多 400 张，杜绝每帧新建纹理）
         cur = self._fmt_dur(max(0.0, t - self.head_pad))
         s = self._clock.get(cur)
@@ -1545,14 +1623,15 @@ class LiveRenderer:
         self.tex_y.use(0)
         self.tex_uv.use(1)
         self._quad("small", 0, 0, SW, SH)
+        self._update_amb()
 
         self.fbo.use()
         ctx.clear(*BG, 1.0)
         p = self.p_bg
-        p["u_bg"].value = 0
+        p["u_amb"].value = 0
         p["u_res"].value = (SW, SH)
         p["u_frame"].value = float(i)
-        self.tex_env.use(0)
+        self.tex_amb[self._amb_i].use(0)
         self._quad("bg", 0, 0, SW, SH)
         self._draw_video(t)
         self._draw_lyrics(t, idx)
