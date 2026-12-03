@@ -1785,10 +1785,13 @@ def _ensure_head_silence(ffmpeg, mp3_path, target=HEAD_SIL_TARGET, min_sil=HEAD_
         if me:
             leading = float(me.group(1))
     if leading >= min_sil:
-        return 0.0
+        # 原片自带的前导静音已经够长：不插入，但**必须返回它**。
+        # 渲染器/轴平移要的是「cut 起点内容相对 mp3 起点的偏移」，返回 0 会让
+        # 歌词与音画一起提前 leading 秒（§180）。
+        return leading
     pad = max(0.0, target - leading)
     if pad <= 0.01:
-        return 0.0
+        return leading
     ms = int(round(pad * 1000))
     tmp = mp3_path + ".pad.mp3"
     rc, _, err = run([ffmpeg, "-y", "-v", "error", "-i", mp3_path,
@@ -1798,7 +1801,10 @@ def _ensure_head_silence(ffmpeg, mp3_path, target=HEAD_SIL_TARGET, min_sil=HEAD_
         log("  ⚠ 片头静音插入失败：%s" % (err or "")[-160:])
         return 0.0
     os.replace(tmp, mp3_path)
-    return pad
+    # ⚠ 返回「mp3 头部前导静音总量」= leading + pad，**不是插入量 pad**（§180）。
+    # 旧版返回 pad，原片自带的 leading（本例 0.065s）就被漏掉，成片里 cut 起点内容
+    # 实际出现在 leading+pad 处，而渲染器只按 pad 减 —— 歌词比人声早那 0.065s。
+    return leading + pad
 
 
 class PreRenderGateError(Exception):

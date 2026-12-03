@@ -1336,7 +1336,13 @@ class LiveRenderer:
                 self.tex_uv.write(bytes(self.csize))
             # 否则：源已到尾，复用上一帧纹理（尾帧定格比黑屏可接受得多）
 
-        idx = self._update_motion(t)
+        # 歌词/滚动走的是「cut 相对」时间轴（0 = 切点），而 t 是「正片画面」时间轴
+        # （0 = 封面结束）。mp3 头部补过 head_pad 静音，切点内容实际出现在 t=head_pad 处，
+        # 所以查轴前必须减掉它。上面两处（源解码、面部轨迹）都减了，只有歌词没减 ——
+        # 结果是整轴歌词比人声早 head_pad 秒（§180 实测 0.935s：第二行换行落在 22.52，
+        # 而正确位置是 3.0+0.935+19.52=23.46）。
+        tl = t - self.head_pad
+        idx = self._update_motion(tl)
         ctx = self.ctx
         self.fbo.use()
         ctx.clear(*BG, 1.0)
@@ -1385,7 +1391,7 @@ class LiveRenderer:
         self._quad("vid", PANEL_X, 0, PANEL_W, SH)
 
         # ---- 歌词
-        self._draw_lyrics(t, idx)
+        self._draw_lyrics(tl, idx)
 
         # ---- 底部
         self._draw_footer(t)
@@ -1695,7 +1701,8 @@ class LiveRenderer:
             self._draw_cover(i)
             return
         t = (i - self.cover_frames) * self.dt
-        idx = self._update_motion(t)
+        tl = t - self.head_pad
+        idx = self._update_motion(tl)
         ctx = self.ctx
         if not getattr(self, "_still_src", False):
             self._load_still_source(t)
@@ -1720,7 +1727,7 @@ class LiveRenderer:
         self.tex_amb[self._amb_i].use(0)
         self._quad("bg", 0, 0, SW, SH)
         self._draw_video(t)
-        self._draw_lyrics(t, idx)
+        self._draw_lyrics(tl, idx)
         self._draw_footer(t)
         # 与 render_frame 保持一致：正片头 COVER_IN_SEC 从 COVER_OUT_ALPHA 亮度提亮。
         # 静帧路径漏掉这段会让「封面→正片」在静帧里看成硬切，误导调试（§170/§172）。
