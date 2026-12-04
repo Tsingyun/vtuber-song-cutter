@@ -55,6 +55,7 @@ MARK_ALPHA = 0.46                   # 横条不透明度：它是「指针」不
 # LYR_X−40，整条横条都被字盖住，再留着就只是两道叠在一起的横线。
 MARK_ROLL_FADE = (8.0, 40.0)
 LYR_W = 722.0                       # 列宽：LYR_X + 722 = 1824 = 底栏时间码右对齐线
+LYR_SAFE = LYR_W - 8.0             # 长行装框上限：留 8px 呼吸，超过就按最长行缩字号（§182）
 LYR_FADE_R = (LYR_X + LYR_W - 68.0, LYR_X + LYR_W)   # 右缘软淡出（只对「宽于列宽」的行启用）：
                                     # 超宽行滚到尾时右端会顶到列框，不淡就是硬切半个字（§166.5）
 LYR_FADE = (LYR_X - 104.0, LYR_X)   # 左缘软淡出区间（设计坐标 / 屏幕空间），宽度 ≈ 2 倍字宽：
@@ -614,6 +615,35 @@ class LiveRenderer:
         self.pitch = t["pitch"]
         self.tr_px = t["tr_px"]
 
+    def _fit_lyric_px(self):
+        """歌词字号按最长行自适应（§182）。
+
+        中文歌词常有 14~15 字长句，50px 步进下整行约 810 设计px，而列宽只有 722 ——
+        右端会被 LYR_FADE_R 淡掉、再往外的部分硬切在画面边缘。《香格里拉》28 行里
+        12 行中招，观众看到的就是"最后一个字只剩一半"。
+        这里拿最长行的实测量反推字号，行距/译文字号同比例缩，单曲内节奏不变；
+        短句歌（《仰望》最长 11 字）算出来 k>=1，不触发，观感与旧版完全一致。
+        """
+        try:
+            f = get_font(self.body_font, self.px * self.res, BASE_WEIGHT)
+        except Exception:
+            return
+        max_w = 0.0
+        for ln in self.lines:
+            w = sum(f.getlength(c) for c in ln["text"]) / float(self.res)
+            if w > max_w:
+                max_w = w
+        # 活动行会按 SCALE_ACT 放大（1.14 倍），装框要按**放大后**的宽度算，
+        # 否则量着 723 刚好、画出来 824，最后一个字仍会被右缘淡出切掉半截。
+        cap = LYR_SAFE / (1.0 + SCALE_ACT)
+        if max_w > cap:
+            k = cap / max_w
+            self.px = round(self.px * k, 2)
+            self.pitch = round(self.pitch * k, 2)
+            self.tr_px = round(self.tr_px * k, 2)
+            log("[live] 歌词列宽自适应：最长行 %.0f > 列宽 %.0f → 字号 %g（×%.3f）"
+                % (max_w, LYR_W, self.px, k))
+
     # ------------------------------------------------------------------
     def prepare(self):
         j = self.job
@@ -642,6 +672,7 @@ class LiveRenderer:
         self.body_font = "sans_sc" if lang == "zh" else "sans_jp"
         self.trans_font = "sans_sc"
         self._set_type(lang)
+        self._fit_lyric_px()
         log("[live] %d 行歌词 · 语言 %s（%gpx/行距 %g）· 译文 %d 行 · %.2fs"
             % (len(self.lines), lang, self.px, self.pitch, len(self.trans), self.duration))
 
@@ -1688,6 +1719,7 @@ class LiveRenderer:
         self.body_font = "sans_sc" if lang == "zh" else "sans_jp"
         self.trans_font = "sans_sc"
         self._set_type(lang)
+        self._fit_lyric_px()
         for i, ln in enumerate(self.lines):
             nxt = self.lines[i + 1]["t"] if i + 1 < len(self.lines) else self.duration
             est = 0.42 * len(ln["text"]) + 0.9
