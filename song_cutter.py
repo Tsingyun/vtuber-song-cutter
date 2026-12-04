@@ -2079,8 +2079,9 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     _ex_s, _ex_e = seg.get("cut_start_abs"), seg.get("cut_end_abs")
     if _ex_s is not None and _ex_e is not None:
         cs, ce = float(_ex_s), float(_ex_e)
-        ref = {"cut_start": cs, "cut_end": ce, "onset": None, "silence_at": None,
+        ref = {"cut_start": cs, "cut_end": ce, "onset": cs, "silence_at": None,
                "notes": ["人工核定切点（跳过波形精修）"]}
+        onset_abs = cs
         log("  切点: 人工核定 %.2f → %.2f（%.1fs）" % (cs, ce, ce - cs))
     else:
         ref = wave_refine.refine_segment(ffmpeg, src, seg["start"], seg["end"],
@@ -2338,7 +2339,11 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     try:
         _ref_info = timeline_sync.match_ref(fetch_name, linfo.get("artist") or artist,
                                             workdir, log=log)
-        if _ref_info.get("ok"):
+        if _ex_s is not None:
+            # 人工核定切点（RULES 铁律）：清唱/无伴奏片的原曲对齐必然跑飞，
+            # 前奏对齐在这里只负责给 2.5 提供参考曲，绝不能覆盖 cs。
+            log("  前奏起点: 人工核定切点 %.2f → 跳过原曲对齐覆盖" % cs)
+        elif _ref_info.get("ok"):
             _intro = intro_start.detect(ffmpeg, src, _ref_info["ref"], cs, log=log)
             if _intro.get("ok"):
                 log("  前奏起点: %.3f（原曲对齐 移调%+d 峰值%.2f 残差中位%.3fs "
@@ -2369,7 +2374,9 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         log("  原曲分析: slope=%.5f 残差RMS=%.3fs%s，锚点=%.3f" % (
             sync["slope"], sync.get("rms", 0.0), corr, sync["onset_abs"]))
         new_ce = round(sync["song_end_abs"] + timeline_sync.TAIL_KEEP, 3)
-        if not _audio_src and cs + MIN_SEC <= new_ce < ce - 0.5:
+        if _ex_e is not None:
+            log("  尾部切点: 人工核定 %.2f（原曲结束点 %.2f 不采用）" % (ce, new_ce))
+        elif not _audio_src and cs + MIN_SEC <= new_ce < ce - 0.5:
             log("  尾部切点: %.2f → %.2f（伴奏结束 + %.1fs 余韵）" % (
                 ce, new_ce, timeline_sync.TAIL_KEEP))
             ce = new_ce
