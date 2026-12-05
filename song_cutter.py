@@ -3176,6 +3176,12 @@ def main():
 
     for si, srt_path in enumerate(srts, 1):
         tag = os.path.splitext(os.path.basename(srt_path))[0][:14]
+        # 同一天两场时，前 14 个字符往往一模一样（`20261204-陪你这个猪摸鱼` /
+        # `20261204-陪你这个猪过周五` 都截成 `20261204-陪你这个猪`），后一场会把
+        # 前一场的切点缓存覆盖掉。SRT 名里的「N点场」是唯一稳定区分，补进 tag。
+        _m = re.search(r"(\d{1,2})点场", os.path.basename(srt_path))
+        if _m:
+            tag += "-%s点" % _m.group(1)
         seg_json = os.path.join(seg_dir, "%s-%s.json" % (ymd, tag))
         log("--- 第 %d/%d 场：%s ---" % (si, len(srts), os.path.basename(srt_path)))
         data = detect_songs(cfg, args.date, srt_path, seg_json, force=args.redetect,
