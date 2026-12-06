@@ -5192,6 +5192,39 @@ self.serif = "serif_sc" if _tl == "zh" else "serif_jp"
 **自检**：封面静帧里逐字看标题，任何「方框 / 叉框 / 空白」都是缺字。
 外文歌 + 中文歌名是最容易中的组合。
 
+### §191.1 同一首歌有两个「标题」——底栏曲名是**第二处**，别只修封面（2026-12-06 当天二次中招）
+
+§191 只修了 `self.serif`（片头封面），出片后用户截的图仍是豆腐块。位置不是封面，是
+**左下角信息条的曲名小标题**（`_draw_footer` → `tex_title`），它借用的是 `body_font`：
+
+```python
+self.body_font = "sans_sc" if lang == "zh" else "sans_jp"   # 按**歌词**语言
+self.tex_title = self._label(title, self.body_font, ...)     # ← 中文曲名被塞进 sans_jp
+```
+
+`body_font` 按歌词语言选是对的（英文歌词两套字库都能排），但**曲名不能跟歌词**走。
+修法：单开一个 `title_font`，判定口径与封面完全一致（`_tl`），曲名用它：
+
+```python
+self.title_font = "sans_sc" if _tl == "zh" else "sans_jp"
+self.tex_title = self._label(self.job.get("title") or "", self.title_font, TITLE_PX, 800, 16)
+```
+
+字形实测（`get_font` + PIL 逐字排）：
+
+| 字库 | 在银河中孤独摇摆 |
+|---|---|
+| `sans_sc` | 全部正常 |
+| `sans_jp` | 在**▯**河 中孤独**▯▯**（银/摇/摆 三个缺字，与成片截图逐字一致）|
+
+**排查顺序（下次直接照这个走）**：先看 manifest 的 `renderer` 字段——它是**历史遗留标签，
+不可信**（本片写着 `player-4k60`，实际是 live 版式；判据是画面里有没有 `01 / LYRICS` /
+`MUSIC VIDEO` 这类只存在于 `live_render.py` 的刊头字样）。然后按「同一曲名在几处被绘制」
+逐个过：封面横向巨题（`self.serif`）、底栏小标题（`tex_title`）、歌词行（`body_font`，
+可以跟歌词语言）、其余固定文案（`self.sans` = `sans_sc`，本来就是简体，不会中招）。
+
+**不要相信「静帧复验通过」**：那次验的是封面那条路径，底栏根本不在同一帧里。
+
 ## §192 译文补齐循环里别复用 `best` 这个名字（2026-12-06）
 
 `lyrics_trans.find_translation()` 里外层 `best` 是「当前最优候选」的 dict，

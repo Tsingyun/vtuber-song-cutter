@@ -857,6 +857,10 @@ class LiveRenderer:
         if _tl == "en":
             _tl = lang                      # 纯英文标题：两套字库都能排，沿用歌词语言
         self.serif = "serif_sc" if _tl == "zh" else "serif_jp"   # 片头封面（海报语言，保留衬线）
+        # 左下角曲名小标题也按**标题**语言取字库：它原先借用 body_font（歌词语言），
+        # 英文歌就落到 sans_jp 上排中文曲名 → 「银/摇/摆」三个简体专用字变豆腐块
+        # （2026-12-06《在银河中孤独摇摆》实测：封面修好了，角落这处漏改，§191 补）。
+        self.title_font = "sans_sc" if _tl == "zh" else "sans_jp"
         self.sans = "sans_sc"
         # 歌词：粗体无衬线（A 方案）。日文歌用 JP 字形，中文歌用 SC 字形，同族同设计。
         self.body_font = "sans_sc" if lang == "zh" else "sans_jp"
@@ -1025,8 +1029,9 @@ class LiveRenderer:
             self.unit_h.append(adv)
             y += adv
         # 固定文案
-        # 底栏歌名与歌词同一套粗体，整片只有一个「字体声音」
-        self.tex_title = self._label(self.job.get("title") or "", self.body_font, TITLE_PX, 800, 16)
+        # 底栏歌名与歌词同一套粗体，整片只有一个「字体声音」；
+        # 但字库按**标题**语言选（title_font），不能直接用歌词的 body_font（§191）。
+        self.tex_title = self._label(self.job.get("title") or "", self.title_font, TITLE_PX, 800, 16)
         self.tex_artist = self._label_b(self._artist_line(), self.sans, LABEL_PX, 300)
         self.tex_vocal = self._label_b(self._vocal_line(), self.sans, LABEL_PX, 300)
         self.tex_clock = self._label("00:00", self.sans, CLOCK_PX, 400, 8)
@@ -1947,6 +1952,10 @@ class LiveRenderer:
         if _tl == "en":
             _tl = lang                      # 纯英文标题：两套字库都能排，沿用歌词语言
         self.serif = "serif_sc" if _tl == "zh" else "serif_jp"   # 片头封面（海报语言，保留衬线）
+        # 左下角曲名小标题也按**标题**语言取字库：它原先借用 body_font（歌词语言），
+        # 英文歌就落到 sans_jp 上排中文曲名 → 「银/摇/摆」三个简体专用字变豆腐块
+        # （2026-12-06《在银河中孤独摇摆》实测：封面修好了，角落这处漏改，§191 补）。
+        self.title_font = "sans_sc" if _tl == "zh" else "sans_jp"
         self.sans = "sans_sc"
         # 歌词：粗体无衬线（A 方案）。日文歌用 JP 字形，中文歌用 SC 字形，同族同设计。
         self.body_font = "sans_sc" if lang == "zh" else "sans_jp"
