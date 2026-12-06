@@ -617,33 +617,41 @@ class LiveRenderer:
         self.tr_px = t["tr_px"]
 
     def _fit_lyric_px(self):
-        """歌词字号按最长行自适应（§182）。
+        """歌词字号**逐行**自适应（§188，取代 §182 的统一缩字号）。
 
-        中文歌词常有 14~15 字长句，50px 步进下整行约 810 设计px，而列宽只有 722 ——
-        右端会被 LYR_FADE_R 淡掉、再往外的部分硬切在画面边缘。《香格里拉》28 行里
-        12 行中招，观众看到的就是"最后一个字只剩一半"。
-        这里拿最长行的实测量反推字号，行距/译文字号同比例缩，单曲内节奏不变；
-        短句歌（《仰望》最长 11 字）算出来 k>=1，不触发，观感与旧版完全一致。
+        §182 的写法是「量全片最长行 → 反推一个统一字号」。对中文长句（14~15 字，
+        约 810~824 设计px，只超列宽 13%）那叫轻微修边，缩到 43px 观感无感。
+        但拉丁歌词天然长得多：Poker Face 有一行 66 字符、量出 1648px，超列宽 2.3 倍
+        → 统一字号被压到 19px，全片 58 行跟着一起塌成最小号（短句「Mum-mum-mum-mah」
+        明明只有 544px，也只剩 19px，右边空出一大片）。
+
+        现在每行按**自己的**宽度收敛：装得下就用预设字号，装不下才缩到刚好。行距
+        仍走固定 pitch —— 小字行在自己的槽里居中，整列节奏不变。
         """
         try:
             f = get_font(self.body_font, self.px * self.res, BASE_WEIGHT)
         except Exception:
             return
-        max_w = 0.0
-        for ln in self.lines:
-            w = sum(f.getlength(c) for c in ln["text"]) / float(self.res)
-            if w > max_w:
-                max_w = w
         # 活动行会按 SCALE_ACT 放大（1.14 倍），装框要按**放大后**的宽度算，
         # 否则量着 723 刚好、画出来 824，最后一个字仍会被右缘淡出切掉半截。
-        cap = LYR_SAFE / (1.0 + SCALE_ACT)
-        if max_w > cap:
-            k = cap / max_w
-            self.px = round(self.px * k, 2)
-            self.pitch = round(self.pitch * k, 2)
-            self.tr_px = round(self.tr_px * k, 2)
-            log("[live] 歌词列宽自适应：最长行 %.0f > 列宽 %.0f → 字号 %g（×%.3f）"
-                % (max_w, LYR_W, self.px, k))
+        #
+        # 留 2px 余量 + 字号向下取到 **0.5 的整数倍**（§188 二次修）：`em_mask` 里
+        # fpx = int(round(px × 2)) 会把字号**向上取整**，22.0 写成 21.79 → 实际按 22
+        # 排，行宽比估算多 1%；再乘 1.14 放大，722.6 就越过 722 触发右缘淡出，
+        # 行尾「nobody)」淡掉。px 取 0.5 倍数后 fpx 精确等于 px×2，估算与实际一致。
+        cap = (LYR_SAFE - 2.0) / (1.0 + SCALE_ACT)
+        self._line_px, self._line_k = [], []
+        for ln in self.lines:
+            w = sum(f.getlength(c) for c in ln["text"]) / float(self.res)
+            k = 1.0 if w <= cap else cap / max(w, 1e-6)
+            px_i = math.floor(self.px * k * 2.0) / 2.0 if k < 1.0 else self.px
+            self._line_px.append(round(px_i, 2))
+            self._line_k.append(k)
+        ks = self._line_k
+        if not ks:
+            return
+        log("[live] 歌词字号逐行自适应：%d 行，k %g~%g，%d 行被压缩"
+            % (len(ks), min(ks), max(ks), sum(1 for k in ks if k < 0.999)))
 
     # ------------------------------------------------------------------
     def prepare(self):
@@ -784,11 +792,16 @@ class LiveRenderer:
         # 模糊档位：上限压到 BLUR_MAX —— 旧版 12px 会把远处的字糊成灰块，
         # 字形边缘完全消失，看着像「字变小了/行距变紧了」，是「间距不匀」的一大来源。
         blur_levels = (0.0, BLUR_MAX * 0.25, BLUR_MAX * 0.5, BLUR_MAX * 0.75, BLUR_MAX)
+        _lpx = getattr(self, "_line_px", None) or []
         for i, ln in enumerate(self.lines):
+            # 逐行字号（§188）：长行缩到自己能装框，短行保持预设。内边距（要容下模糊
+            # 半径）随字号等比缩，否则小字行会带着一圈大字号的死边，右缘淡出位置就不准了。
+            px_i = _lpx[i] if i < len(_lpx) else self.px
+            pad_i = PAD_EM * (px_i / self.px)
             sp = {"i": i, "t": ln["t"], "end": ln["end"], "words": ln["words"],
-                  "xs": None, "w": 0, "h": 0, "blurs": []}
+                  "xs": None, "w": 0, "h": 0, "blurs": [], "px": px_i, "pad": pad_i}
             img, w, h, xs, base, asc, em = em_mask(
-                ln["text"], self.body_font, self.px, BASE_WEIGHT, pad=PAD_EM, ss=2.0)
+                ln["text"], self.body_font, px_i, BASE_WEIGHT, pad=pad_i, ss=2.0)
             sp["w"], sp["h"], sp["xs"] = w, h, xs
             sp["base"], sp["asc"], sp["em"] = base, asc, em
             sp["blurs"] = [self._upload(img if b <= 0.01 else
@@ -798,8 +811,12 @@ class LiveRenderer:
             if tr:
                 # 译文与原文**同一套模糊档位**：5 档各烘一张，绘制时按原文当前的
                 # 档位取同一张 —— 这就是「同步虚化」的实现方式（不是叠加滤镜）。
+                _tk = px_i / self.px
+                tr_px_i = self.tr_px * _tk
+                tpad_i = PAD_TR * _tk
                 ti, tw, th, _, tbase, tasc, tem = em_mask(
-                    tr, self.trans_font, self.tr_px, TRANS_WEIGHT, pad=PAD_TR, ss=2.0)
+                    tr, self.trans_font, tr_px_i, TRANS_WEIGHT, pad=tpad_i, ss=2.0)
+                sp["tpad"] = tpad_i
                 sp["tr"] = self._upload(ti)
                 sp["tr_blurs"] = [self._upload(ti if b <= 0.01 else
                                                ti.filter(ImageFilter.GaussianBlur(b * 2.0)))
@@ -809,12 +826,16 @@ class LiveRenderer:
             self.sprites.append(sp)
 
         # 行位：原文 em 顶边（设计坐标，未滚动）。带译文的那一行推进多 TR_EXTRA。
+        # 行距按**本行字号**等比缩（§188）：逐行字号下若行距恒为 pitch，20px 小字行
+        # 塞在 96 的槽里居中，上下各留 38px 死白，整列看着忽紧忽松；等比缩之后
+        # 「行距 / 字号」恒定，字号大的段落自然松弛、字号小的段落自然紧凑。
         self.tops = []
         self.unit_h = []
         y = 0.0
         for sp in self.sprites:
             self.tops.append(y)
-            adv = self.pitch + (TR_EXTRA if sp.get("tr") else 0.0)
+            _k = sp.get("px", self.px) / self.px
+            adv = (self.pitch + (TR_EXTRA if sp.get("tr") else 0.0)) * _k
             self.unit_h.append(adv)
             y += adv
         # 固定文案
@@ -1274,11 +1295,11 @@ class LiveRenderer:
             T1 = words[j + 1] if j + 1 < n and words[j + 1] is not None else sp["end"]
             f = 0.0 if T1 <= T0 else max(0.0, min(1.0, (t - T0) / (T1 - T0)))
             x0 = xs[j]
-            x1 = xs[j + 1] if j + 1 < n else xs[j] + self.px * 0.6
+            x1 = xs[j + 1] if j + 1 < n else xs[j] + sp.get("px", self.px) * 0.6
             return x0 + (x1 - x0) * f
         s, e = sp["t"], sp["end"]
         f = 0.0 if e <= s else max(0.0, min(1.0, (t - s) / (e - s)))
-        return xs[0] + (xs[-1] + self.px * 0.6 - xs[0]) * f
+        return xs[0] + (xs[-1] + sp.get("px", self.px) * 0.6 - xs[0]) * f
 
     # ------------------------------------------------------------------
     def _update_amb(self):
@@ -1545,8 +1566,8 @@ class LiveRenderer:
         """歌词绘制：A 方案的粗体 + Apple Music 滚动，重新排版到右侧竖栏。
 
         版式只有三件事：**字**、**色**（墨色跟着画面色相走）、**光**（焦点柔光）。
-        几何一律查 tops[]（逐行累计行位），行距只由 pitch 决定，与「这一行带不带
-        译文」「当前行放大了多少」都无关 —— 所以整列在任何时刻都是等距的（§167）。
+        几何一律查 tops[]（逐行累计行位），行距 = pitch × 本行字号系数，与「这一行
+        带不带译文」「当前行放大了多少」都无关 —— 整列在任何时刻「行距/字号」恒定（§188）。
         """
         fade = LYR_FADE
         rows = []
@@ -1590,7 +1611,7 @@ class LiveRenderer:
             mk = 1.0 - _sstep(roll, MARK_ROLL_FADE[0], MARK_ROLL_FADE[1])
             if mk <= 0.004:
                 continue
-            cy = ytop + sp["asc"] - self.px * 0.36
+            cy = ytop + sp["asc"] - sp["px"] * 0.36
             self.p_sol["u_color"].value = (INK[0], INK[1], INK[2],
                                            MARK_ALPHA * edge * mk)
             self._quad("sol", LYR_MARK_X, cy - LYR_MARK_H * 0.5, LYR_MARK_W, LYR_MARK_H)
@@ -1602,12 +1623,15 @@ class LiveRenderer:
             # 不再叠音节律动：那 0.6% 的逐字顶动会在卡拉 OK 填充时才看得出来，
             # 读作「歌词在跳」，与「安静的阅读」相冲（§168）。
             sc = 1.0 + SCALE_ACT * a
-            iw = (sp["w"] - PAD_EM * 2.0) * sc
+            # 内边距按本行字号算（§188）：逐行字号下 PAD_EM 是预设字号的值，
+            # 直接拿来量小字行会把行宽多算 30px，右缘淡出就提前削字。
+            pad = sp.get("pad", PAD_EM)
+            iw = (sp["w"] - pad * 2.0) * sc
             ox = 0.0
             if i == idx and iw > LYR_W:
                 # 超宽行：按演唱进度横移，已唱的字滚到左侧淡出窗外
                 fw = self._fill_px(sp, t) * sc
-                want = max(0.0, min(iw - LYR_W, fw - PAD_EM * sc - LYR_W * 0.42))
+                want = max(0.0, min(iw - LYR_W, fw - pad * sc - LYR_W * 0.42))
                 cur = sp.get("oxs", 0.0)
                 cur += (want - cur) * min(1.0, self.dt * 3.2)
                 sp["oxs"] = cur
@@ -1621,7 +1645,7 @@ class LiveRenderer:
             # 模糊档位（量化到 5 档，与预烘一致）；活动行恒为 0 档（对焦）
             lvl = 0 if bl < BLUR_MAX * 0.18 else min(4, int(round(bl / (BLUR_MAX * 0.25))))
             tex = sp["blurs"][lvl]
-            x = LYR_X - PAD_EM * sc - ox + 3.0 * a
+            x = LYR_X - pad * sc - ox + 3.0 * a
             y = ytop + sp["em"] * 0.5 - sp["h"] * sc * 0.5
 
             # 超宽行才开右缘淡出：正常行右端没有顶到列框，淡出会白白削掉尾部
@@ -1646,14 +1670,15 @@ class LiveRenderer:
                 ta = alpha * TRANS_K
                 tbase = ytop + sp["asc"] + TR_DY
                 ty = tbase - sp["tr_base"] * tsc
-                tx = LYR_X - PAD_TR * tsc + 1.0
+                tx = LYR_X - sp.get("tpad", PAD_TR) * tsc + 1.0
                 tb = sp.get("tr_blurs")
                 ttex = tb[lvl] if tb else sp["tr"]
                 tr_w = sp["tw"] * tsc
                 self._draw_tex({"tex": ttex}, tx, ty, tr_w, sp["th"] * tsc,
                                (INK[0], INK[1], INK[2], ta), fadex=fade,
                                fader=(LYR_FADE_R
-                                      if (LYR_X + tr_w - PAD_TR * 2.0 * tsc + 1.0) > LYR_W
+                                      if (LYR_X + tr_w - sp.get("tpad", PAD_TR) * 2.0 * tsc
+                                          + 1.0) > LYR_W
                                       else None))
 
     def _draw_footer(self, t):
