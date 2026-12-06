@@ -78,6 +78,13 @@ TYPE = {
 }
 TR_EXTRA = 26.0                     # 有译文时行推进的额外量（译文块 + 与下行的呼吸）
 TR_DY = 33.0                        # 译文基线相对原文基线的下移量（成对贴在原文脚下）
+# 译文与**原文墨迹底**的最小光学间隙（设计 px）。TR_DY 是「按基线」量的，而基线下还有
+# 降部：拉丁 g/y/p 与半角逗号下探 ~0.22em，中文「，」「（）」下探 ~0.13em。基线恒定
+# 33px 意味着「有降部的行」译文会被墨迹压住 —— 2026-12-06《在银河中孤独摇摆》实测：
+# Latin 行降部 11px，活动行放大 1.14 倍后间隙 −2.6px（负值，直接叠字）；中文逗号行
+# 也只剩 4.0px。改法见 _build_sprites：逐行量墨迹底，只给「降部超过常规」的行补足到
+# 这个间隙，无降部的行 tdy 仍是 33.7（+0.7px 设计值 ≈ 4K 下 1.4px，看不出来）。
+TR_MIN_GAP = 7.0
 TRANS_K = 0.60                      # 译文 / 原文 的不透明度比例（**常数**：两条曲线同步变化）
 TRANS_WEIGHT = 500                  # 译文与原文同族同风格，只靠字号 + 字重分主次
 PAD_EM = 22.0                       # 原文精灵内边距：要容得下最大模糊半径（6.4×2 超采样 ≈ 19）
@@ -990,6 +997,12 @@ class LiveRenderer:
                 ln["text"], self.body_font, px_i, BASE_WEIGHT, pad=pad_i, ss=2.0)
             sp["w"], sp["h"], sp["xs"] = w, h, xs
             sp["base"], sp["asc"], sp["em"] = base, asc, em
+            # 本行墨迹底相对基线（正向量）。用 getbbox 取真实像素范围 —— 不能用
+            # `desc`（em 框降部）代替：字体的降部是「留给所有字」的槽位，而这一行
+            # 实际有没有压下来，只有量墨迹才知道（这行是「银河」还是「pace,」）。
+            _ss = img.size[1] / h if h else 2.0
+            _bb = img.getbbox()
+            sp["desc"] = (max(0.0, (_bb[3] - 1) / _ss - base)) if _bb else 0.0
             sp["blurs"] = [self._upload(img if b <= 0.01 else
                                         img.filter(ImageFilter.GaussianBlur(b * 2.0)))
                            for b in blur_levels]
@@ -1013,6 +1026,22 @@ class LiveRenderer:
                                   for b in blur_levels]
                 sp["tw"], sp["th"] = tw, th
                 sp["tr_base"], sp["tr_asc"], sp["tr_em"] = tbase, tasc, tem
+                # 译文墨迹顶（相对**译文基线**，负数）。译文自身的字高随内容变：
+                # 一句以「加快步伐」开头 vs 以「the」开头，墨迹顶差 5px 上下，
+                # 所以间隙必须按实测算，不能拿 asc 顶替。
+                _tss = ti.size[1] / th if th else 2.0
+                _bbt = ti.getbbox()
+                sp["tr_top"] = ((_bbt[1]) / _tss - tbase) if _bbt else -tasc
+                # 本行译文基线相对原文基线的下移量（§194）：保证「原文墨迹底 →
+                # 译文墨迹顶」至少 TR_MIN_GAP。两项必须算进去，漏一项就还是会压：
+                #   ① 原文降部随**活动行放大**一起变深（×1.14）；
+                #   ② 放大是围绕 em 框中心做的，基线本身也被推低 SCALE_ACT×(asc−em/2)。
+                _shift = SCALE_ACT * max(0.0, asc - em * 0.5)
+                _need = (sp["desc"] * (1.0 + SCALE_ACT) + _shift
+                         + TR_MIN_GAP - sp["tr_top"])
+                # 下界锁在 TR_DY：译文只会被降部往下推，绝不因为「译文本身很矮」
+                # 反而往上蹭到原文身上（那也是重叠，只是方向相反）。
+                sp["tdy"] = max(TR_DY, _need)
             self.sprites.append(sp)
 
         # 行位：原文 em 顶边（设计坐标，未滚动）。带译文的那一行推进多 TR_EXTRA。
@@ -1855,11 +1884,13 @@ class LiveRenderer:
 
             # 译文：与原文同属一个视觉单元 —— 同一个 act / bs / edge / 模糊档位，
             # 同一族字体、同一套墨色，只是字号小一档、字重轻一档。
-            # 位置钉在「原文基线 + TR_DY」，所以永远是「原文在上、译文紧跟在下」。
+            # 位置钉在「原文基线 + 本行 tdy」：无降部的行 tdy 仍等于 TR_DY（版式
+            # 不变），降部深的行（拉丁 g/y/p、半角逗号、中文「，」）按墨迹实测补足
+            # 到 TR_MIN_GAP，所以永远是「原文在上、译文紧跟在下」且**不叠字**（§194）。
             if sp.get("tr"):
                 tsc = 1.0 + 0.05 * a
                 ta = alpha * TRANS_K
-                tbase = ytop + sp["asc"] + TR_DY
+                tbase = ytop + sp["asc"] + sp.get("tdy", TR_DY)
                 ty = tbase - sp["tr_base"] * tsc
                 tx = LYR_X - sp.get("tpad", PAD_TR) * tsc + 1.0
                 tb = sp.get("tr_blurs")
