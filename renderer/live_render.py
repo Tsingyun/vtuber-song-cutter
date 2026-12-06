@@ -562,6 +562,91 @@ def body_lang(text: str) -> str:
     return "ja"
 
 
+# 行首不许出现的标点：断行时若恰好落在这些字符前，宁可让它跟着上一行（溢出几个 px，
+# 远比「下一行开头一个逗号」好看）。
+PUNCT_HEAD = "，。、！？；：）】」』》…》,.!?;:)]}"
+
+
+def _split_balanced(toks, sep, cap, wpx):
+    """把 tokens 拆成**最少**行数，并在行数不变的前提下让各行宽度尽量均匀。
+
+    纯贪心会得到「第一行塞满 620px、第二行只剩 90px」这种长短悬殊的版式，
+    一屏里看着就是一宽一窄、重心乱跳（实测 Poker Face 第 123 秒）。
+    行数先按贪心定死（不增加行数、不动节奏），再用一次线性划分 DP 把最宽行压到最小。
+    """
+    m = len(toks)
+    if m == 0:
+        return None
+
+    def wt(i, j):
+        return wpx(sep.join(toks[i:j]))
+
+    # 1) 贪心求最少行数；单个词就超宽则放弃（交给硬拆）
+    n, i = 1, 0
+    while True:
+        j = i
+        while j + 1 <= m and wt(i, j + 1) <= cap:
+            j += 1
+        if j == i:
+            return None
+        if j >= m:
+            break
+        i = j
+        n += 1
+
+    # 2) 恰好 n 行的划分：最小化「最宽行」
+    INF = float("inf")
+    prev = [INF] * (m + 1)
+    prev[0] = 0.0
+    hist = []
+    for _k in range(n):
+        cur = [INF] * (m + 1)
+        back = [-1] * (m + 1)
+        for j in range(1, m + 1):
+            for i in range(j - 1, -1, -1):
+                w = wt(i, j)
+                if w > cap:
+                    if j - i == 1:
+                        continue
+                    break
+                v = max(prev[i], w)
+                if v < cur[j]:
+                    cur[j] = v
+                    back[j] = i
+        hist.append(back)
+        prev = cur
+    if prev[m] == INF:
+        return None
+
+    cuts, j = [], m
+    for k in range(n - 1, -1, -1):
+        i = hist[k][j]
+        if i < 0:
+            return None
+        cuts.append(sep.join(toks[i:j]))
+        j = i
+    cuts.reverse()
+    return cuts
+
+
+def _hard_split(txt, cap, wpx):
+    """按字符硬拆，保证每行 <= cap。标点不留在行首。"""
+    rows, cur = [], ""
+    for ch in txt:
+        if cur and wpx(cur + ch) > cap:
+            if ch in PUNCT_HEAD:
+                rows.append(cur + ch)
+                cur = ""
+                continue
+            rows.append(cur)
+            cur = ch
+        else:
+            cur += ch
+    if cur.strip():
+        rows.append(cur)
+    return [r.strip() for r in rows if r.strip()]
+
+
 class LiveRenderer:
     """一次构造，逐帧渲染，最后交给 NVENC。"""
 
@@ -615,6 +700,90 @@ class LiveRenderer:
         self.px = t["px"]
         self.pitch = t["pitch"]
         self.tr_px = t["tr_px"]
+
+    def _wrap_long_lines(self):
+        """超宽行**折成多行**（§189），字号/行距/对齐全片统一。
+
+        §188 的「逐行缩字号」只能保证不越界，代价是长行变小、短行照旧 ——
+        同一屏里 19px 与 50px 混排，观众看到的就是「字号忽大忽小」。折行才是正解：
+        行宽超过列宽就拆成两行（必要时三行），字号回到预设，整列重新整齐。
+
+        内容与顺序完全不变：只在原文的空格/字间插入断点，不增删字符。
+
+        时间分配：有逐字标签就用该子行首字的时刻；没有就按**实测行宽**比例切分原行的
+        [t, 下一行 t)。按宽度比按字数更准 —— `(she's got me like nobody)` 与
+        `Oh oh oh` 字数相近、演唱时长差几倍。
+
+        只对**拉丁歌词**折行：中文 14~15 字长句超列宽 13%，缩到 43px 观感无感（§182），
+        折成两行反而把一句拆散；拉丁歌词是整段短语、且超宽可达 2.6 倍，才必须折。
+        """
+        try:
+            f = get_font(self.body_font, self.px * self.res, BASE_WEIGHT)
+        except Exception:
+            return
+
+        def wpx(s):
+            return sum(f.getlength(c) for c in s) / float(self.res)
+
+        cap = (LYR_SAFE - 2.0) / (1.0 + SCALE_ACT)
+        orig_n = len(self.lines)
+        out, n_wrap = [], 0
+        for idx, ln in enumerate(self.lines):
+            txt = ln["text"]
+            if "tkey" not in ln:
+                ln["tkey"] = round(ln["t"] * 100)
+            if wpx(txt) <= cap or body_lang(txt) != "en":
+                out.append(ln)
+                continue
+            parts = self._split_row(txt, cap, wpx)
+            if len(parts) <= 1:
+                out.append(ln)        # 单个词就超宽（极罕见）→ 交给逐行缩字号兜底
+                continue
+            n_wrap += 1
+            nxt = self.lines[idx + 1]["t"] if idx + 1 < len(self.lines) else self.duration
+            span = max(0.4, nxt - ln["t"])
+            wsum = sum(wpx(p) for p in parts) or 1.0
+            words = ln.get("words") or []
+            off, acc = 0, 0.0
+            for j, p in enumerate(parts):
+                if words and len(words) == len(txt):
+                    st = words[min(off, len(words) - 1)]
+                else:
+                    st = ln["t"] + span * (acc / wsum)
+                out.append({"t": round(st, 3), "text": p, "words": [],
+                            "tkey": ln["tkey"] if j == 0 else None})
+                off += len(p)
+                acc += wpx(p)
+        if n_wrap:
+            self.lines = out
+            log("[live] 长行折行：%d 行超宽被拆，%d → %d 行（单行上限 %.0fpx）"
+                % (n_wrap, orig_n, len(out), cap))
+
+    @staticmethod
+    def _split_row(txt, cap, wpx):
+        """把一行拆成若干行，每行宽度 <= cap。拉丁按空格断，中日文按字断。"""
+        latin = sum(1 for c in txt if c.isascii() and c.isalpha())
+        if latin and " " in txt.strip():
+            toks = [t for t in txt.split(" ") if t]
+            rows = _split_balanced(toks, " ", cap, wpx)
+            if rows and all(wpx(r) <= cap for r in rows):
+                return rows
+            # 单个词自己就超宽 → 退回贪心 + 按字符硬拆
+            rows, cur = [], ""
+            for tk in toks:
+                cand = tk if not cur else cur + " " + tk
+                if cur and wpx(cand) > cap:
+                    rows.append(cur)
+                    cur = tk
+                else:
+                    cur = cand
+            if cur:
+                rows.append(cur)
+            fin = []
+            for r in rows:
+                fin.extend([r] if wpx(r) <= cap else _hard_split(r, cap, wpx))
+            return fin
+        return _hard_split(txt, cap, wpx)
 
     def _fit_lyric_px(self):
         """歌词字号**逐行**自适应（§188，取代 §182 的统一缩字号）。
@@ -681,6 +850,7 @@ class LiveRenderer:
         self.body_font = "sans_sc" if lang == "zh" else "sans_jp"
         self.trans_font = "sans_sc"
         self._set_type(lang)
+        self._wrap_long_lines()      # 先折行（§189），装不下才逐行缩字号兜底
         self._fit_lyric_px()
         log("[live] %d 行歌词 · 语言 %s（%gpx/行距 %g）· 译文 %d 行 · %.2fs"
             % (len(self.lines), lang, self.px, self.pitch, len(self.trans), self.duration))
@@ -807,7 +977,7 @@ class LiveRenderer:
             sp["blurs"] = [self._upload(img if b <= 0.01 else
                                         img.filter(ImageFilter.GaussianBlur(b * 2.0)))
                            for b in blur_levels]
-            tr = self.trans.get(round(ln["t"] * 100))
+            tr = self.trans.get(ln.get("tkey") or round(ln["t"] * 100))
             if tr:
                 # 译文与原文**同一套模糊档位**：5 档各烘一张，绘制时按原文当前的
                 # 档位取同一张 —— 这就是「同步虚化」的实现方式（不是叠加滤镜）。
@@ -1760,6 +1930,7 @@ class LiveRenderer:
         self.body_font = "sans_sc" if lang == "zh" else "sans_jp"
         self.trans_font = "sans_sc"
         self._set_type(lang)
+        self._wrap_long_lines()      # 静帧与正式渲染必须同一条路径，漏调会骗人（§182）
         self._fit_lyric_px()
         for i, ln in enumerate(self.lines):
             nxt = self.lines[i + 1]["t"] if i + 1 < len(self.lines) else self.duration
