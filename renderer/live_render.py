@@ -744,9 +744,15 @@ class LiveRenderer:
             span = max(0.4, nxt - ln["t"])
             wsum = sum(wpx(p) for p in parts) or 1.0
             words = ln.get("words") or []
+            # parse_lrc 在**没有逐字标签**时也会把每个字填成同一个行首时刻，于是
+            # words 非空却毫无信息量：拆开的子行全部拿到同一个 t，译文的 key 也就
+            # 全部命中同一行 —— 同一句译文在折开的每一行重复显示（2026-12-06 实测）。
+            # 只有逐字时刻真的递增（末字比首字晚 0.05s 以上）才按字取时刻。
+            _words_ok = (bool(words) and len(words) == len(txt)
+                         and (words[-1] - words[0]) > 0.05)
             off, acc = 0, 0.0
             for j, p in enumerate(parts):
-                if words and len(words) == len(txt):
+                if _words_ok:
                     st = words[min(off, len(words) - 1)]
                 else:
                     st = ln["t"] + span * (acc / wsum)
@@ -844,7 +850,13 @@ class LiveRenderer:
 
         main_text = "".join(l["text"] for l in self.lines)
         lang = body_lang(main_text)
-        self.serif = "serif_sc" if lang == "zh" else "serif_jp"   # 片头封面（海报语言，保留衬线）
+        # 封面衬线字体要按**标题**的语言选，不能按歌词：日文衬线（serif_jp）缺
+        # 「银/摇/摆」这类简体专用字形，英文歌（歌词 lang=en）若沿用 serif_jp，
+        # 中文标题会整片排成豆腐块（2026-12-06《在银河中孤独摇摆》实测）。
+        _tl = body_lang(j.get("title") or "")
+        if _tl == "en":
+            _tl = lang                      # 纯英文标题：两套字库都能排，沿用歌词语言
+        self.serif = "serif_sc" if _tl == "zh" else "serif_jp"   # 片头封面（海报语言，保留衬线）
         self.sans = "sans_sc"
         # 歌词：粗体无衬线（A 方案）。日文歌用 JP 字形，中文歌用 SC 字形，同族同设计。
         self.body_font = "sans_sc" if lang == "zh" else "sans_jp"
@@ -977,7 +989,11 @@ class LiveRenderer:
             sp["blurs"] = [self._upload(img if b <= 0.01 else
                                         img.filter(ImageFilter.GaussianBlur(b * 2.0)))
                            for b in blur_levels]
-            tr = self.trans.get(ln.get("tkey") or round(ln["t"] * 100))
+            # 折行后的子行：第一子行带 tkey，其余 tkey=None 是「这一行不配译文」的
+            # **明确**指令（§189）。不能用 `or` 回退成按行时间反查 —— 折开的每行
+            # 都会因此挂上同一句译文（2026-12-06《希望有羽毛和翅膀》实测）。
+            _tk = ln["tkey"] if "tkey" in ln else round(ln["t"] * 100)
+            tr = self.trans.get(_tk) if _tk else None
             if tr:
                 # 译文与原文**同一套模糊档位**：5 档各烘一张，绘制时按原文当前的
                 # 档位取同一张 —— 这就是「同步虚化」的实现方式（不是叠加滤镜）。
@@ -1924,7 +1940,13 @@ class LiveRenderer:
                 for it in parse_lrc(f.read()):
                     self.trans[round(it["t"] * 100)] = it["text"]
         lang = body_lang("".join(l["text"] for l in self.lines))
-        self.serif = "serif_sc" if lang == "zh" else "serif_jp"   # 片头封面（海报语言，保留衬线）
+        # 封面衬线字体要按**标题**的语言选，不能按歌词：日文衬线（serif_jp）缺
+        # 「银/摇/摆」这类简体专用字形，英文歌（歌词 lang=en）若沿用 serif_jp，
+        # 中文标题会整片排成豆腐块（2026-12-06《在银河中孤独摇摆》实测）。
+        _tl = body_lang(j.get("title") or "")
+        if _tl == "en":
+            _tl = lang                      # 纯英文标题：两套字库都能排，沿用歌词语言
+        self.serif = "serif_sc" if _tl == "zh" else "serif_jp"   # 片头封面（海报语言，保留衬线）
         self.sans = "sans_sc"
         # 歌词：粗体无衬线（A 方案）。日文歌用 JP 字形，中文歌用 SC 字形，同族同设计。
         self.body_font = "sans_sc" if lang == "zh" else "sans_jp"

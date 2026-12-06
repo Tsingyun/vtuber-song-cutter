@@ -185,7 +185,11 @@ def find_translation(title: str, our_lrc_text: str,
                 continue
             t = ours[i][0]
             t_hi = ours[i + 1][0] - 0.05 if i + 1 < len(ours) else t + 6.0
-            best, bd = None, 1.0
+            # 临时变量必须叫 best_j：`best` 在外层就是「当前最优候选」的 dict，
+            # 这里拿它存行号（int）会把外层变量污染成 int，循环末尾
+            # `best["meta"]` 立刻 TypeError（2026-12-06《在银河中孤独摇摆》实测：
+            # 只有真正走到第二遍补齐的曲子才会踩到，之前几首都没命中过这条分支）。
+            best_j, bd = None, 1.0
             for j in range(last_j + 1, len(cand)):
                 if j in used_j or j not in tr_idx:
                     continue
@@ -194,11 +198,11 @@ def find_translation(title: str, our_lrc_text: str,
                     continue
                 d = abs(ct - t)
                 if d <= bd:
-                    best, bd = j, d
-            if best is not None:
-                mapping[i] = best
-                used_j.add(best)
-                last_j = best
+                    best_j, bd = j, d
+            if best_j is not None:
+                mapping[i] = best_j
+                used_j.add(best_j)
+                last_j = best_j
         lines = {}
         for i, j in mapping.items():
             # 整段译文已在上面判定为中文；逐行不再判，否则「我说」「找到的」这类短句会被误杀
