@@ -1013,9 +1013,19 @@ class LiveRenderer:
         tpx = 0.0
         if title:
             n = len(title)
+            # 断行点：中日文可在任意字间切（按 40% 处就近）；**拉丁标题只能在空格处切**
+            # —— 旧版一律按 40% 字数硬切，"Poker Face"(10 字) 被切成 "Poke"/"r Face"，
+            # 单词从中间断开（2026-12-06 踩到）。含空格时取离 40% 最近的空格。
             cut = max(1, int(round(n * 0.40))) if n >= 4 else n   # またあした → また/あした
-            l1, l2 = title[:cut], title[cut:]
-            px = min(self._fit_px(l2 or l1, self.serif, 900, 780.0, track=-0.02), 280.0)
+            if " " in title.strip():
+                cands = [i + 1 for i, c in enumerate(title) if c == " " and 0 < i + 1 < n]
+                if cands:
+                    cut = min(cands, key=lambda k: abs(k - n * 0.40))
+            l1, l2 = title[:cut].strip(), title[cut:].strip()
+            # 字号按**两行里更宽的那行**收敛：只量 l2 会让更长的 l1 溢出画心。
+            px = min(self._fit_px(l2 or l1, self.serif, 900, 780.0, track=-0.02),
+                     self._fit_px(l1, self.serif, 900, 780.0, track=-0.02),
+                     280.0)
             tpx = px
 
             def ink_box(s):
