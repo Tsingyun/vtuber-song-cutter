@@ -5311,3 +5311,43 @@ sp["tdy"] = max(TR_DY, sp["desc"] * (1 + SCALE_ACT) + _shift + TR_MIN_GAP - sp["
 
 **自检**：拿含 `,`/`g`/`y`/`，`/`（）` 的行跑一遍静帧，肉眼看「标点与译文之间有没有
 一条清楚的缝」；或直接量：活动行 `tdy + tr_top − desc×1.14 − shift` 必须 ≥ 7。
+
+## §195 同名歌 / 翻唱版：只有 artist 和封面能区分，字面校验挡不住（2026-12-08）
+
+三条实测，都是「按歌名抓歌词」的固有陷阱：
+
+1. **《眼泪》按歌名抓拿到的是汪苏泷版**（`lrclib:Silence Wang`）。范晓萱原版与
+   汪苏泷翻唱版**歌词文本完全相同**（同一首黄国伦词曲）、时长也只差零点几秒 →
+   `text_overlap_ratio` 和 `lyrics_coverage` 全部通过，**只有 artist 字段能区分**。
+   必须显式指定 `artist_hint`，并对缓存 `info.artist` 做人工核对。
+   范晓萱版 = netease id 230587，280.3s。
+
+2. **《366日》缓存里 artist 存成「清水翔太」**。他是翻唱（feat. 仲宗根泉），
+   原唱是冲绳乐队 **HY**。同名歌的搜索结果里，翻唱版常常比原唱更靠前。
+   另：搜「366日 HY」首条是《HY LOVERS BEST》**精选集**，按「合集/精选必须复核」
+   的规矩要跳过，取原专辑 **《HeartY》**（id 741078，352.506s）。
+
+3. **`cache_key()` 会 `_norm` 后把非 `\w` 换成下划线并转小写**：
+   `Poker Face` → `_lrc_pokerface.json`。按原名写 `_lrc_Poker Face.json` **读不到**，
+   主程序当无缓存重新联网抓（白钉一遍，且抓回来的是别的版本）。
+
+自检顺序（钉缓存后必做）：
+
+```python
+# 1) 文件真名要对
+from songcut.lyrics_fetch import cache_key
+assert os.path.exists("_media_cache/_lrc_%s.json" % cache_key(title))
+# 2) artist 要是原唱，不是翻唱者
+assert d["info"]["artist"] == 原唱名
+# 3) 模拟主程序校验，看有没有被判 stale 重抓
+lrc, cov, info = fetch_lyrics_and_cover(title, artist_hint=原唱名, dur=原曲秒,
+                                        cache_dir=CC, cover_artist=原唱名)
+assert "cache_invalidated" not in info and info["lyrics_source"].startswith("netease")
+# 4) 封面必须**看一眼**：文件名对不代表图对（366日 那次是清水翔太精选集封面）
+```
+
+**封面不能只信字段**：`cover_artist` 写对、图仍是翻唱者专辑图的情况真实发生过
+（2026-12-08《366日》）。抽出来目视确认画面上的歌手名/专辑名。
+
+**LRC 时间戳是 `[mm:ss.xx]`，第一段是分钟**。写成 `mm*3600 + ss` 会得到
+14760s 这种荒谬值，而 `lyrics_coverage` 会变成 52 而非拒绝——不报错的错。
