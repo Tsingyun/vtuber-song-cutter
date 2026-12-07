@@ -1257,7 +1257,12 @@ class LiveRenderer:
             # 断行点：中日文可在任意字间切（按 40% 处就近）；**拉丁标题只能在空格处切**
             # —— 旧版一律按 40% 字数硬切，"Poker Face"(10 字) 被切成 "Poke"/"r Face"，
             # 单词从中间断开（2026-12-06 踩到）。含空格时取离 40% 最近的空格。
-            cut = max(1, int(round(n * 0.40))) if n >= 4 else n   # またあした → また/あした
+            # 短标题不拆行（2026-12-08 实测）：4~5 字按 40% 硬切会断在数字中间 ——
+            # 《366日》被切成「36 / 6日」，半截数字很难看。只有单行字号仍够大
+            # （>=200px，说明拆了反而更小）才保持单行。
+            _single = (n <= 5 and
+                       self._fit_px(title.strip(), self.serif, 900, 780.0, track=-0.02) >= 200.0)
+            cut = n if _single else (max(1, int(round(n * 0.40))) if n >= 4 else n)
             if " " in title.strip():
                 cands = [i + 1 for i, c in enumerate(title) if c == " " and 0 < i + 1 < n]
                 if cands:

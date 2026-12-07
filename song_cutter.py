@@ -2897,6 +2897,10 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
             "cover_sec": round(float(job.get("cover_sec") or 0.0), 3),
             "tail_sec": round(float(job.get("tail_sec") or 0.0), 3),
             "fade_sec": round(float(job.get("fade_sec") or 0.0), 3),
+            # ⚠ artist 必须带出去（2026-12-08 实测）：produce_one 的返回值缺这一项时，
+            #    主流程 entry = {..., **ref_extra} 里就没有 artist，manifest 全写 null ——
+            #    画面是对的（job["artist"] 有值），但归档记录看不出原唱，事后无法核对。
+            "artist": artist,
             "album": _album, "album_year": _album_year,
             "timeline_offset_s": (round(tl_offset, 2) if tl_offset is not None else None),
             "orig_duration_s": (round(linfo["netease_duration_ms"] / 1000.0, 1)
