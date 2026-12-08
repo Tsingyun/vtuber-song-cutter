@@ -5575,3 +5575,58 @@ python tools/axis_diagnose.py ... --apply        # 整轴平移并写回（.bak 
 平移后中位归零，但 L32（−1.24）、L58（−1.13）这类「歌词自己打错」的行仍在。
 要让**逐句**都准，下一步是走 `lyric-align`（MIT，已装）+ Demucs 人声干声，见
 `12-08歌词逐句对轴方案调研.md` 阶段 1/2。
+
+---
+
+## §202 lyric-align 接入（MIT）与其**硬边界**：只能当锚点补充，不能当轴（2026-12-08）
+
+### 装了什么
+
+```
+lyric-align 0.4.2   (pip install "lyric-align[asr]")   核心纯 stdlib
+faster-whisper 1.2.1 / ctranslate2 4.9.2   (asr extra)
+demucs 4.1.0 + sympy 1.14.0                (separate；不碰本机 torch 2.12+cu128)
+```
+
+`demucs` 安装会把 `sympy` 从 1.13.1 升到 1.14.0 —— 顺带修掉 torch 一直抱怨的
+`sympy>=1.13.3` 缺口，`pip check` 现在干净。**不要再装 `[separate]` extra**，
+它会重新解析 torch 依赖；`pip install demucs` 单独装最安全。
+
+### 硬边界（Poker Face 实测，重复副歌 4 遍）
+
+| 项 | 结果 |
+| --- | --- |
+| ASR 质量 | 不差：「I wanna hold them like they do in Texas, please」逐句可读 |
+| 覆盖率（`--pairing auto`） | **0/58** |
+| 覆盖率（`--threshold 0.2`） | 28/58 = **48%** |
+| 与现有轴偏差 | 前 10 行 −0.53~+0.36（**这段是准的**）；之后一路涨到 **+76.20s** |
+
+**+76s 不是精度问题，是行配错了遍数**：「Po-po-po-poker face」「I'll get him hot」
+在歌里出现 4 次，字符级模糊匹配只要整块错一遍，后面全部顺延（与 §152 同一个坑）。
+按**行号** zip 比对还会把这种错位误读成「轴偏了几十秒」——必须按**文本**配对。
+
+⇒ 结论：**它不能直接产成轴**。可用的是「与基准偏差 ≤0.8s 的锚点」，
+其余一律拒绝。流行歌普遍有重复副歌，所以这条限制是常态而不是特例。
+
+### 桥接工具 `tools/lyric_align_bridge.py`
+
+```bash
+python tools/lyric_align_bridge.py --audio seg.wav --lrc segments/ov_X.lrc \
+       --language en --separate --threshold 0.2 [--apply]
+python tools/lyric_align_bridge.py ... --segments cached.json     # 复用转写，秒出
+```
+
+- 以现有轴为基准：`|lyric-align − 基准| ≤ --max-dev(0.8)` 才采纳，其余列出拒绝
+- 按文本（difflib）配对，不按行号
+- **采纳率 < 30% 拒绝写盘** —— 宁可不改，也不把轴改坏
+- 中间文件落 `_tmp/lyric_align/<轴名>/`，不污染 `segments/`
+- 轴备份 `.bak` 永不覆盖（同 §201）
+
+### 什么时候值得用它
+
+只在**重复度低、且现有轴本身可疑**的歌上跑；跑完看报告：
+采纳率 ≥70% 且拒绝行集中在副歌 → 可以采纳。否则老老实实走
+`axis_diagnose`（常数偏移）+ `char_align`（我方字符级对齐，有邻域约束）。
+
+⚠ 人声干声是硬前提（官方实测：干声 19/20 命中 / 0.50s，混音 8/20 / 1.59s）。
+本项目她的伴奏声很大，**不 `--separate` 基本等于白跑**。
