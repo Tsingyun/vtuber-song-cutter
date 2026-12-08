@@ -55,7 +55,8 @@ MARK_ALPHA = 0.46                   # 横条不透明度：它是「指针」不
 # LYR_X−40，整条横条都被字盖住，再留着就只是两道叠在一起的横线。
 MARK_ROLL_FADE = (8.0, 40.0)
 LYR_W = 722.0                       # 列宽：LYR_X + 722 = 1824 = 底栏时间码右对齐线
-LYR_SAFE = LYR_W - 8.0             # 长行装框上限：留 8px 呼吸，超过就按最长行缩字号（§182）
+LYR_SAFE = LYR_W - 8.0             # 长行装框上限：留 8px 呼吸。**超过也不缩字号**，
+                                   # 只标记为「需滚动」，由活动行左移读完（§200）
 LYR_FADE_R = (LYR_X + LYR_W - 68.0, LYR_X + LYR_W)   # 右缘软淡出（只对「宽于列宽」的行启用）：
                                     # 超宽行滚到尾时右端会顶到列框，不淡就是硬切半个字（§166.5）
 LYR_FADE = (LYR_X - 104.0, LYR_X)   # 左缘软淡出区间（设计坐标 / 屏幕空间），宽度 ≈ 2 倍字宽：
@@ -711,9 +712,9 @@ class LiveRenderer:
     def _wrap_long_lines(self):
         """超宽行**折成多行**（§189），字号/行距/对齐全片统一。
 
-        §188 的「逐行缩字号」只能保证不越界，代价是长行变小、短行照旧 ——
-        同一屏里 19px 与 50px 混排，观众看到的就是「字号忽大忽小」。折行才是正解：
-        行宽超过列宽就拆成两行（必要时三行），字号回到预设，整列重新整齐。
+        折行是「不缩字号」的第一手段：把装不下的长句拆成两行（必要时三行），
+        每行都回到预设字号，整列重新整齐。折不动（中日文、或单个词就超宽）的，
+        交给 `_draw_lyrics` 的横向滚动（§200）—— 两条路都不改字号。
 
         内容与顺序完全不变：只在原文的空格/字间插入断点，不增删字符。
 
@@ -721,8 +722,9 @@ class LiveRenderer:
         [t, 下一行 t)。按宽度比按字数更准 —— `(she's got me like nobody)` 与
         `Oh oh oh` 字数相近、演唱时长差几倍。
 
-        只对**拉丁歌词**折行：中文 14~15 字长句超列宽 13%，缩到 43px 观感无感（§182），
-        折成两行反而把一句拆散；拉丁歌词是整段短语、且超宽可达 2.6 倍，才必须折。
+        只对**拉丁歌词**折行：拉丁歌词是整段短语、超宽可达 2.6 倍，不折就读不完。
+        中日文**不折**（折了把一句拆散，而且日文句子边界靠助词、断在三行外很难看），
+        超宽时由横向滚动读完 —— 中文 15 字行只需滚 100~180px，比拆成两行更自然（§200）。
         """
         try:
             f = get_font(self.body_font, self.px * self.res, BASE_WEIGHT)
@@ -744,7 +746,7 @@ class LiveRenderer:
                 continue
             parts = self._split_row(txt, cap, wpx)
             if len(parts) <= 1:
-                out.append(ln)        # 单个词就超宽（极罕见）→ 交给逐行缩字号兜底
+                out.append(ln)        # 单个词就超宽（极罕见）→ 交给横向滚动（§200）
                 continue
             n_wrap += 1
             nxt = self.lines[idx + 1]["t"] if idx + 1 < len(self.lines) else self.duration
@@ -799,41 +801,45 @@ class LiveRenderer:
         return _hard_split(txt, cap, wpx)
 
     def _fit_lyric_px(self):
-        """歌词字号**逐行**自适应（§188，取代 §182 的统一缩字号）。
+        """歌词字号**全片统一**，装不下的行走横向滚动（§200，取代 §188 逐行缩字号）。
 
-        §182 的写法是「量全片最长行 → 反推一个统一字号」。对中文长句（14~15 字，
-        约 810~824 设计px，只超列宽 13%）那叫轻微修边，缩到 43px 观感无感。
-        但拉丁歌词天然长得多：Poker Face 有一行 66 字符、量出 1648px，超列宽 2.3 倍
-        → 统一字号被压到 19px，全片 58 行跟着一起塌成最小号（短句「Mum-mum-mum-mah」
-        明明只有 544px，也只剩 19px，右边空出一大片）。
+        字号曾被缩过两次，都是为了让超宽行「不出框」，但两次都输在同一件事上：
+        观众对**字号突变**的敏感度远高于对**行被裁**的容忍度。
+          · §182 全片按最长行缩 → 一行 66 字符把 58 行一起拖到 19px；
+          · §188 改成逐行缩 → 只坏那一行，可那一行在同屏里明显小一档，
+            366日 末句「別れているのにあなたの事ばかり」（16 全角，832px）被压到
+            43px，旁边邻行 52px，一眼就看出来（2026-12-08 用户报「字体大小不统一」）。
 
-        现在每行按**自己的**宽度收敛：装得下就用预设字号，装不下才缩到刚好。行距
-        仍走固定 pitch —— 小字行在自己的槽里居中，整列节奏不变。
+        现在**一个字都不缩**：字号恒为预设 px，行距 / 译文缩放 / 内边距随之全片统一。
+        超宽行保持原大，交给 `_draw_lyrics` 里本来就写好的「活动行按演唱进度向左
+        滚动」把整句读完 —— 那正是 Apple Music / Spotify 的通行做法。
         """
         try:
             f = get_font(self.body_font, self.px * self.res, BASE_WEIGHT)
         except Exception:
             return
-        # 活动行会按 SCALE_ACT 放大（1.14 倍），装框要按**放大后**的宽度算，
-        # 否则量着 723 刚好、画出来 824，最后一个字仍会被右缘淡出切掉半截。
-        #
-        # 留 2px 余量 + 字号向下取到 **0.5 的整数倍**（§188 二次修）：`em_mask` 里
-        # fpx = int(round(px × 2)) 会把字号**向上取整**，22.0 写成 21.79 → 实际按 22
-        # 排，行宽比估算多 1%；再乘 1.14 放大，722.6 就越过 722 触发右缘淡出，
-        # 行尾「nobody)」淡掉。px 取 0.5 倍数后 fpx 精确等于 px×2，估算与实际一致。
+        # 活动行会按 SCALE_ACT 放大（1.14 倍），判「装不装得下」要按**放大后**的
+        # 宽度算，否则量着 723 刚好、画出来 824，会被右缘淡出切掉半截。留 2px 余量。
         cap = (LYR_SAFE - 2.0) / (1.0 + SCALE_ACT)
-        self._line_px, self._line_k = [], []
-        for ln in self.lines:
+        self._line_px = [self.px] * len(self.lines)
+        self._line_k = [1.0] * len(self.lines)
+        # 只做体检，不改字号：记下哪些行要靠滚动才能读完（供日志与验收核对）。
+        self._roll_lines = []
+        for i, ln in enumerate(self.lines):
             w = sum(f.getlength(c) for c in ln["text"]) / float(self.res)
-            k = 1.0 if w <= cap else cap / max(w, 1e-6)
-            px_i = math.floor(self.px * k * 2.0) / 2.0 if k < 1.0 else self.px
-            self._line_px.append(round(px_i, 2))
-            self._line_k.append(k)
-        ks = self._line_k
-        if not ks:
+            if w > cap:
+                self._roll_lines.append((i, round(w, 1)))
+        if not self.lines:
             return
-        log("[live] 歌词字号逐行自适应：%d 行，k %g~%g，%d 行被压缩"
-            % (len(ks), min(ks), max(ks), sum(1 for k in ks if k < 0.999)))
+        if self._roll_lines:
+            _mw = max(w for _, w in self._roll_lines)
+            log("[live] 歌词字号全片统一 %gpx：%d/%d 行超宽 → 横向滚动"
+                "（最宽 %.0fpx = 列宽 %.0f%%）"
+                % (self.px, len(self._roll_lines), len(self.lines),
+                   _mw, 100.0 * _mw / LYR_W))
+        else:
+            log("[live] 歌词字号全片统一 %gpx：%d 行全部装框，无需滚动"
+                % (self.px, len(self.lines)))
 
     # ------------------------------------------------------------------
     def prepare(self):
@@ -987,8 +993,8 @@ class LiveRenderer:
         blur_levels = (0.0, BLUR_MAX * 0.25, BLUR_MAX * 0.5, BLUR_MAX * 0.75, BLUR_MAX)
         _lpx = getattr(self, "_line_px", None) or []
         for i, ln in enumerate(self.lines):
-            # 逐行字号（§188）：长行缩到自己能装框，短行保持预设。内边距（要容下模糊
-            # 半径）随字号等比缩，否则小字行会带着一圈大字号的死边，右缘淡出位置就不准了。
+            # 字号全片统一（§200）：`_line_px` 恒等于预设 px，不再逐行收敛。这里保留
+            # 查表写法，是为了「若将来某行必须特例」只改 `_fit_lyric_px` 一处即可。
             px_i = _lpx[i] if i < len(_lpx) else self.px
             pad_i = PAD_EM * (px_i / self.px)
             sp = {"i": i, "t": ln["t"], "end": ln["end"], "words": ln["words"],
@@ -1045,9 +1051,8 @@ class LiveRenderer:
             self.sprites.append(sp)
 
         # 行位：原文 em 顶边（设计坐标，未滚动）。带译文的那一行推进多 TR_EXTRA。
-        # 行距按**本行字号**等比缩（§188）：逐行字号下若行距恒为 pitch，20px 小字行
-        # 塞在 96 的槽里居中，上下各留 38px 死白，整列看着忽紧忽松；等比缩之后
-        # 「行距 / 字号」恒定，字号大的段落自然松弛、字号小的段落自然紧凑。
+        # 行距按**本行字号**等比缩：字号统一后系数恒为 1，写法保留是为了特例时不必
+        # 再改这里 ——「行距 / 字号」恒定，整列节奏才不忽紧忽松（§188 / §200）。
         self.tops = []
         self.unit_h = []
         y = 0.0
@@ -1848,8 +1853,8 @@ class LiveRenderer:
             # 不再叠音节律动：那 0.6% 的逐字顶动会在卡拉 OK 填充时才看得出来，
             # 读作「歌词在跳」，与「安静的阅读」相冲（§168）。
             sc = 1.0 + SCALE_ACT * a
-            # 内边距按本行字号算（§188）：逐行字号下 PAD_EM 是预设字号的值，
-            # 直接拿来量小字行会把行宽多算 30px，右缘淡出就提前削字。
+            # 内边距随本行字号走（§200 后字号统一，`pad` 恒为 PAD_EM；保留乘法是为了
+            # 万一给某行特例字号时不带着一圈大字号死边，右缘淡出位置才算得准）。
             pad = sp.get("pad", PAD_EM)
             iw = (sp["w"] - pad * 2.0) * sc
             ox = 0.0
