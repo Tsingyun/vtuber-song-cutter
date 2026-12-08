@@ -570,6 +570,31 @@ def body_lang(text: str) -> str:
     return "ja"
 
 
+def title_lang(text: str) -> str:
+    """**标题**专用的语言判定：宁可偏 SC，绝不落到 JP 字库。
+
+    `body_lang` 的 `han >= 3` 门槛是给整段歌词算的，挪到标题上会翻车：
+    2 个字的纯汉字标题（「讨厌」「私奔」「眼泪」）han=2 → 落到 `return "ja"`，
+    取 serif_jp / sans_jp。日文字库**没有简体专用字形**，`讨`/`厌` 直接排成
+    两个 .notdef 叉框（2026-12-08《讨厌》片头实测，§203）。
+    「私奔」能过纯粹因为 私/奔 都是日本常用字 —— 运气，不是设计。
+
+    判据改成：有假名 → ja；没有假名但有汉字（哪怕只有 1 个）→ zh；
+    有拉丁 → en；其余 → ja。思源 SC 同时覆盖简体与日文汉字，
+    所以「kanji-only 的日文标题」走 SC 也不会缺字，反之则一定会缺。
+    """
+    kana = sum(1 for c in text if "\u3040" <= c <= "\u30ff")
+    han = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
+    latin = sum(1 for c in text if c.isascii() and c.isalpha())
+    if kana:
+        return "ja"
+    if han:
+        return "zh"
+    if latin:
+        return "en"
+    return "ja"
+
+
 # 行首不许出现的标点：断行时若恰好落在这些字符前，宁可让它跟着上一行（溢出几个 px，
 # 远比「下一行开头一个逗号」好看）。
 PUNCT_HEAD = "，。、！？；：）】」』》…》,.!?;:)]}"
@@ -866,7 +891,7 @@ class LiveRenderer:
         # 封面衬线字体要按**标题**的语言选，不能按歌词：日文衬线（serif_jp）缺
         # 「银/摇/摆」这类简体专用字形，英文歌（歌词 lang=en）若沿用 serif_jp，
         # 中文标题会整片排成豆腐块（2026-12-06《在银河中孤独摇摆》实测）。
-        _tl = body_lang(j.get("title") or "")
+        _tl = title_lang(j.get("title") or "")
         if _tl == "en":
             _tl = lang                      # 纯英文标题：两套字库都能排，沿用歌词语言
         self.serif = "serif_sc" if _tl == "zh" else "serif_jp"   # 片头封面（海报语言，保留衬线）
@@ -1989,7 +2014,7 @@ class LiveRenderer:
         # 封面衬线字体要按**标题**的语言选，不能按歌词：日文衬线（serif_jp）缺
         # 「银/摇/摆」这类简体专用字形，英文歌（歌词 lang=en）若沿用 serif_jp，
         # 中文标题会整片排成豆腐块（2026-12-06《在银河中孤独摇摆》实测）。
-        _tl = body_lang(j.get("title") or "")
+        _tl = title_lang(j.get("title") or "")
         if _tl == "en":
             _tl = lang                      # 纯英文标题：两套字库都能排，沿用歌词语言
         self.serif = "serif_sc" if _tl == "zh" else "serif_jp"   # 片头封面（海报语言，保留衬线）

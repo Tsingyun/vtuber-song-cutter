@@ -2470,19 +2470,34 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     #   D) 原始时间轴（兜底）。
     tl_src = "raw"
     tl_offset = None          # ASR 对齐推出的「原曲起点 − 切点」，用于切点自检
-    if LRC_OVERRIDE and os.path.exists(LRC_OVERRIDE):
+    # 自动取手工轴（2026-12-09）：一批歌各带自己的权威轴时，--lrc-override 只能给
+    # 一个文件。SONGCUT_AUTO_OV=1 且未显式给 override 时，逐首查
+    # `segments/ov_<歌名>.lrc`（项目约定的权威轴位置），命中就用该首自己的。
+    # 默认关闭 —— 别的日期 segments/ 里可能有同名 ov 轴，不能默默改它们的行为。
+    _ov_path = LRC_OVERRIDE
+    if not _ov_path and os.environ.get("SONGCUT_AUTO_OV") == "1":
+        for _cand in (seg.get("title_guess") or "", disp or ""):
+            _cand = (_cand or "").strip()
+            if not _cand:
+                continue
+            _p = os.path.join("segments", "ov_%s.lrc" % _cand)
+            if os.path.exists(_p):
+                _ov_path = _p
+                log("  歌词时间轴: 自动取手工轴 %s（SONGCUT_AUTO_OV=1）" % _p)
+                break
+    if _ov_path and os.path.exists(_ov_path):
         # ⚠ 自噬保护（2026-11-28 实测踩到）：override 文件如果是**本片的歌词快照**
         # （cuts/<成片名>.lrc），那它每跑一次都会被 head_pad 再平移一遍 ——
         # 跑 4 次就整体晚 4s，而 QC 的 L09 只会把偏差报出来、不会拦（人工轴自证）。
         # 权威轴必须放 segments/ov_<歌名>.lrc，那里从来不被写。
         _snap_abs = os.path.abspath(os.path.splitext(out_mp4)[0] + ".lrc")
-        if os.path.abspath(LRC_OVERRIDE) == _snap_abs:
+        if os.path.abspath(_ov_path) == _snap_abs:
             raise SystemExit(
                 "--lrc-override 指向的正是本片的歌词快照：%s\n"
                 "  快照每次出片都会被 head_pad 再平移一遍，越跑越晚（实测 4 次累计晚 4s）。\n"
                 "  请把权威轴放 segments/ov_<歌名>.lrc（口径：cut 相对时间、不含补静音）再指那里。"
-                % LRC_OVERRIDE)
-        _ov_text = io.open(LRC_OVERRIDE, encoding="utf-8").read()
+                % _ov_path)
+        _ov_text = io.open(_ov_path, encoding="utf-8").read()
         # 前奏闸门（2026-11-24 事故）：override 的「首行相对时间」应当≈原曲官方首行
         # 时间。如果它只有 1~2s 而抓取稿首行有 20s，说明切点落在了第一句歌词上，
         # 卡拉OK 伴奏的前奏整段被切掉 —— 这种片子 QC 全绿（L02/L09/滑窗都是拿人工轴
@@ -2505,8 +2520,8 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         # （通常只有官方第一遍），L02 必然把「现场重复段」全判成多余行而 BLOCK
         # （2026-11-24《东风破》实测：源 16 行 / 成片 36 行，L09 MAE 0.139s 却报不通过）。
         src_lrc = lrc
-        log("  歌词时间轴: 使用 --lrc-override 指定文件（%d 行，跳过对齐链）"
-            % len(lrc.splitlines()))
+        log("  歌词时间轴: 使用手工轴 %s（%d 行，跳过对齐链）"
+            % (_ov_path, len(lrc.splitlines())))
         # ⚠ override 文件按「cut 相对时间」书写，与 dtw/asr/ctc 三条路径口径一致；
         # 片头补静音会让成片时间轴整体后移 head_pad，这里必须同步平移，
         # 否则渲染出的歌词会比人声早 head_pad（0.93s 级），QC 的 L09 也会系统性偏差。
