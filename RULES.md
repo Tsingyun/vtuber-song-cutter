@@ -5753,3 +5753,53 @@ kana → ja ;  han(≥1) → zh ;  latin → en ;  else → ja
 
 ⚠ 同一批里要一起重渲：私奔原来排的是 serif_jp，改了判据后同一个标题会换字形，
 不重渲就和邻曲对不上。
+
+## §204 歌切流程**不再抓专辑封面**（2026-12-09 用户明令）
+
+### 决定
+
+从 2026-12-09 起，出片流程**不再搜索、不再下载专辑封面**。用户原话：
+「既然现在整个流程都没有使用专辑封面的需求，以后做歌切也不用寻找专辑封面了」。
+
+### 为什么可以砍
+
+| 版式 | 封面用途 | 现状 |
+| --- | --- | --- |
+| **live（B，当前默认）** | 片头是**排版字体卡**（`_build_cover()`，纯文字 + 装饰线），全片不出现专辑图 | 完全不需要 |
+| A（唱片，`index.html`） | 左上 260px 封面框 | 缺图时走 `job.mark`（品牌短标记）占位，不报错 |
+| 文字 PV | 可选装饰 | 缺图自动降级 |
+
+⇒ 唯一真实用途是「装饰选型取色」（`decor_pick.cover_signals`），而它本身就有兜底。
+
+### 实现
+
+```python
+# songcut/lyrics_fetch.py
+FETCH_COVER = os.environ.get("SONGCUT_FETCH_COVER", "0") == "1"   # 默认关
+COVER_SKIPPED = "skipped(不抓封面)"
+```
+
+关掉后连**「按原唱再查一次封面」的额外网易云请求**也一起跳过（那是 §195 为封面归属加的第二跳）。
+manifest 的 `cover_source` 记 `skipped(不抓封面)`，日志那行「| 封面: …」一眼可辨。
+
+三个必须一起改的点（只改下载那处会漏）：
+
+1. 下载块 `if cover_url and FETCH_COVER:`
+2. 缓存复用：`d["cover_path"] = None` —— **旧缓存里的图也不能再用**，否则同一批片子有的有图有的没图
+3. 缓存命中条件：`if d.get("lrc") or (FETCH_COVER and d.get("cover_path"))` ——
+   否则「只有封面没有歌词」的残缓存会被当成命中，返回 `lrc=None` 卡死整首
+
+### 副作用（已核实可接受）
+
+`decor_pick.pick()` 拿 `cover=None` 时：
+
+```python
+warmth = ts["warmth"]            # 原本 (封面色相×0.5 + 歌词意象×0.5)
+ornate = ts["ornate"]            # 原本 (封面饱和度×0.5 + 歌词华丽词×0.5)
+```
+
+即装饰风格从「音频 + 歌词 + 封面色」退化为「音频 + 歌词」两信号，
+`reason` 里「信号源」只列这两项。已跑过 12/08 三首，选型结果没有跳变。
+
+⚠ `segments` 里**手写**的 `cover_path` 不受此开关影响（仍会读、仍会进 `job.cover`）。
+以后若真要做带专辑图的 A 版式，显式写 `cover_path` 或临时 `SONGCUT_FETCH_COVER=1` 即可。

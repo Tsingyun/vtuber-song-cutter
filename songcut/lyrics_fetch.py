@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """歌词与封面自动匹配（歌切渲染用）。
 歌词来源优先级：LRCLIB（开源、无鉴权、带同步 LRC）→ 网易云 → 无。
-封面来源：网易云搜索结果的专辑图 → 无（播放器自动用占位封面）。
+封面来源：**默认不抓**（2026-12-09 起）。live 版式全程不画封面，A 版式缺图时播放器
+        自己画占位，所以没必要为封面多花一次搜索 + 一次下载。需要时设
+        `SONGCUT_FETCH_COVER=1` 显式开；segments 里手写的 cover_path 不受此开关影响。
 所有函数失败都返回 None / 降级，不抛异常阻断主流程。
 """
 import io, json, difflib, os, re, time
@@ -10,6 +12,11 @@ import requests
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
 TIMEOUT = (10, 30)
+
+# 专辑封面开关（RULES §204）：默认关。关掉后连「按原唱再查一次封面」的额外请求也省掉，
+# 整条链只剩歌词检索。缓存里残留的旧封面也不再用 —— 否则同一批片子有的有图有的没图。
+FETCH_COVER = os.environ.get("SONGCUT_FETCH_COVER", "0") == "1"
+COVER_SKIPPED = "skipped(不抓封面)"
 
 # 歌词完整性：末行时间戳 / 歌曲时长 低于此值时，判定「疑似残缺」并触发重新拉取。
 # 流行歌的正常 outro 一般在 0.85~0.99；低于 0.80 基本可以断定尾部歌词掉了。
@@ -416,8 +423,13 @@ def fetch_lyrics_and_cover(title, artist_hint="", dur=None, cache_dir=None, ref_
     if os.path.exists(cache_f):
         try:
             d = json.load(io.open(cache_f, encoding="utf-8"))
-            if d.get("lrc") or d.get("cover_path"):
+            # 不抓封面时，「只有封面没有歌词」的残缓存不算命中，落到下面重拉歌词
+            if d.get("lrc") or (FETCH_COVER and d.get("cover_path")):
                 info = d.get("info", {})
+                if not FETCH_COVER:
+                    # 不抓封面：缓存里残留的旧图也不复用（文案见 RULES §204）
+                    d["cover_path"] = None
+                    info["cover_source"] = COVER_SKIPPED
                 # 缓存可能是旧逻辑写下的残缺版本 → 完整性复检；疑似残缺则弃用重拉。
                 # （达尔文 2026-09-30：缓存里存着 26 行的苡慧翻唱版，成了持续污染源）
                 stale = False
@@ -463,7 +475,7 @@ def fetch_lyrics_and_cover(title, artist_hint="", dur=None, cache_dir=None, ref_
                     # hint=改编版歌手时，缓存里的图很可能是改编版的专辑图（《唯一》实测）。
                     # 这里只重下封面，**不动**已核定的歌词轴，避免牵连时间轴。
                     _want_cov = (cover_artist or "").strip()
-                    if _want_cov:
+                    if _want_cov and FETCH_COVER:
                         _have = (info.get("cover_artist") or info.get("artist") or "").strip()
                         if not artist_matches(_want_cov, _have):
                             try:
@@ -582,7 +594,7 @@ def fetch_lyrics_and_cover(title, artist_hint="", dur=None, cache_dir=None, ref_
         info["warn_t2s"] = "繁简转换依赖缺失（pip install opencc-python-reimplemented），歌词可能保留繁体"
 
     cover_path = None
-    if cover_url:
+    if cover_url and FETCH_COVER:
         try:
             r = requests.get(cover_url, headers={"User-Agent": UA}, timeout=TIMEOUT)
             if r.status_code == 200 and r.headers.get("content-type", "").startswith("image"):
@@ -594,7 +606,8 @@ def fetch_lyrics_and_cover(title, artist_hint="", dur=None, cache_dir=None, ref_
     if not cover_url and info.get("cover_source") in (None, "none"):
         # 没有任何可信封面来源时，尝试退回 LRCLIB 的专辑图（若有）
         cover_url = next((s["cover_url"] for s in scored if s.get("cover_url")), None)
-    info["cover_source"] = info.get("cover_source") or "none"
+    info["cover_source"] = info.get("cover_source") or (
+        "none" if FETCH_COVER else COVER_SKIPPED)
     # 记下封面归属的歌手，下次缓存复用时据此判断要不要只重下封面
     if cover_url and nartist:
         info["cover_artist"] = nartist
