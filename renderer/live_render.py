@@ -1886,7 +1886,7 @@ class LiveRenderer:
             if i == idx and iw > LYR_W:
                 # 超宽行：按演唱进度横移，已唱的字滚到左侧淡出窗外
                 fw = self._fill_px(sp, t) * sc
-                want = max(0.0, min(iw - LYR_W, fw - pad * sc - LYR_W * 0.42))
+                want = max(0.0, min(iw - LYR_SAFE, fw - pad * sc - LYR_W * 0.42))
                 cur = sp.get("oxs", 0.0)
                 cur += (want - cur) * min(1.0, self.dt * 3.2)
                 sp["oxs"] = cur
@@ -1904,7 +1904,7 @@ class LiveRenderer:
             y = ytop + sp["em"] * 0.5 - sp["h"] * sc * 0.5
 
             # 超宽行才开右缘淡出：正常行右端没有顶到列框，淡出会白白削掉尾部
-            fr = LYR_FADE_R if (LYR_X + iw - ox) > LYR_W else None
+            fr = LYR_FADE_R if (LYR_X + iw - ox) > (LYR_X + LYR_W) else None
 
             if i == idx:
                 # 活动行：**单遍**绘制，未唱部分用 u_fill.z 压暗。
