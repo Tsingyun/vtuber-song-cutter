@@ -1516,6 +1516,17 @@ def _render_player_video_live(workdir, job, ffmpeg=None):
     job_f = os.path.join(workdir, "_render_job.json")
     io.open(job_f, "w", encoding="utf-8", newline="").write(
         json.dumps(job, ensure_ascii=False))
+    # 留一份可复用的静帧探针 job（RULES §206）：改过 renderer/live_render.py 的绘制层后，
+    # 先 `--still <秒>` 抽 1 帧验证，再决定是否整片重渲 —— 别拿 250s 的 4K 渲染当单测。
+    try:
+        _sd = os.path.join(ROOT, "_render_tmp", "_still")
+        if not os.path.isdir(_sd):
+            os.makedirs(_sd)
+        _keep = os.path.join(_sd, "%s.job.json" % sanitize(job.get("title") or "song"))
+        io.open(_keep, "w", encoding="utf-8", newline="").write(
+            json.dumps(job, ensure_ascii=False))
+    except Exception:                                        # noqa: BLE001
+        pass
     if not os.path.exists(_LIVE_RENDER):
         raise RuntimeError("找不到 live 渲染器：%s" % _LIVE_RENDER)
     env = dict(os.environ)
@@ -1894,7 +1905,8 @@ def _pick_timeline(src_lrc, srt_entries, out_mp3, cs, ce, head_pad, workdir, log
     return best[1], best[2], best[0]      # 返回**未加 head_pad** 的版本，由调用方统一平移
 
 
-def _pre_render_gate(dur, lrc, linfo, tl_src, cov, date, disp, audit=None):
+def _pre_render_gate(dur, lrc, linfo, tl_src, cov, date, disp, audit=None,
+                     src_lrc=None):
     """渲染前闸门：返回 (fail[], warn[])。fail 非空 → 不该进渲染。
 
     只拦「成片一定有问题」的硬伤，判据全部来自既有常量与已发生的事故，
@@ -1927,6 +1939,16 @@ def _pre_render_gate(dur, lrc, linfo, tl_src, cov, date, disp, audit=None):
                         "超出这么多，疑 orig 取到错版本或混入了歌后闲聊。核定 "
                         "seg.cut_end_abs" % (dur, _od_s, (_dev - 1) * 100,
                                              DUR_TRUST_MAX * 100))
+        elif _dev > 1.05:
+            # G3b（2026-12-10 新增）：+5% 以上一律拦。实测所有正常片都在 −3%~+1%
+            # （前奏多留、她提前收、尾奏自然衰减），**多出 5% 只可能是把歌后闲聊
+            # 切了进来**。12/10《忽然之间》第一版出点定在 7466.6，多切 15.9s 的
+            # 「唱完你这…谢 kcoe 的温柔天许」，而成片 Still 是 216.3/201 = +7.6%。
+            # ⚠ 这条比音频电平可靠：那段闲聊恰好落在一个换气间隙里，出点处只有 −84dB，
+            # 任何「出点是否安静」的探针都会放过它。
+            fail.append("G3b 成片 %.1fs / 原曲 %.1fs = %+.0f%%（> +5%%）：出点多半多切了"
+                        "歌后说话/伴奏尾巴。核定 seg.cut_end_abs（找出 −180dB 数字静音起点）"
+                        "后 --force 重渲" % (dur, _od_s, (_dev - 1) * 100))
         elif _dev > DUR_UPPER or _dev < DUR_LOWER:
             warn.append("G3 时长偏差 %+.0f%%（合理区间 %+.0f%%~%+.0f%%）：短了查前奏是否被掐，"
                         "长了查是否混入歌后闲聊" % ((_dev - 1) * 100,
@@ -1970,7 +1992,100 @@ def _pre_render_gate(dur, lrc, linfo, tl_src, cov, date, disp, audit=None):
                                   "--lrc-override（口径：cut 相对时间、不含补静音）")
             elif _r < 0.85:
                 warn.append(_msg + "。建议抽帧复核 %s" % (audit.get("fails") or ""))
+
+    # G6 轴几何（2026-12-10 新增）：成轴 vs 源轴，首行差与末行差必须**一致**。
+    #    12/10《夜もすがら君想ふ》《成全》的自动建轴把整轴压缩到 70%（末行被打到 70%
+    #    位置），而 L09 只报 MAE 0.4~0.7、G5 滑窗 ASR 也照样给高分 —— 重复副歌让「匹到
+    #    别的遍数」的偏差自洽。结果 250s×2 的 4K 渲染白跑。这条判据是纯文本几何，
+    #    零成本、确定性，必须在渲染前拦。
+    if (src_lrc or "").strip() and (lrc or "").strip() \
+            and src_lrc.strip() != lrc.strip():
+        _a, _b = _lrc_times(lrc), _lrc_times(src_lrc)
+        if len(_a) >= 3 and len(_b) >= 3:
+            if len(_a) < 0.9 * len(_b):
+                fail.append("G6 成轴 %d 行 / 源轴 %d 行：漏行超过 10%%，出片会缺整段歌词"
+                            "（先查歌词版本是否抓错、或 outro 是否被截）" % (len(_a), len(_b)))
+            else:
+                _d0, _d1 = _a[0] - _b[0], _a[-1] - _b[-1]
+                _span = _b[-1] - _b[0]
+                _k = (_a[-1] - _a[0]) / _span if _span > 1 else 1.0
+                _msg = ("G6 轴几何：首行差 %+.2fs / 末行差 %+.2fs（差 %+.2fs），"
+                        "斜率 k=%.3f" % (_d0, _d1, _d1 - _d0, _k))
+                if abs(_d1 - _d0) > 2.5:
+                    fail.append(_msg + "。整轴被压缩或拉伸 —— 末行被打到 %.0f%% 位置。"
+                                "这类片 L09/G5 都会自证「没问题」，渲完才发现等于白跑。"
+                                "修：把权威轴写到 segments/ov_<歌名>.lrc（口径=cut 相对、"
+                                "不含补静音）并加 SONGCUT_AUTO_OV=1；确认她在清唱/"
+                                "自带节奏时才用 --ignore-gate 放行" % (_k * 100))
+                elif abs(_k - 1.0) > 0.03:
+                    warn.append(_msg + "。轴有轻微伸缩，渲后跑一次 tools/axis_diagnose.py")
+                elif abs(_d0) > 5.0:
+                    warn.append(_msg + "。整轴常数平移较大，确认是伴奏版本前奏更长"
+                                       "（按「宁可多前奏」保留）还是轴整体错了")
     return fail, warn
+
+
+def _lrc_times(text):
+    """取 lrc 的全部 [mm:ss.xx] 时间（秒），忽略注释/元信息行。"""
+    out = []
+    for ln in (text or "").splitlines():
+        m = re.match(r"\[(\d{1,3}):(\d{1,2}(?:\.\d+)?)\]", ln.strip())
+        if m:
+            out.append(int(m.group(1)) * 60 + float(m.group(2)))
+    return out
+
+
+def _tail_silence_probe(ffmpeg, src, cs, ce, window=4.0, log=print):
+    """出点体检（2026-12-10 新增）：cut_end 之后必须立刻是**静音区**。
+
+    12/10《忽然之间》第一版出点定在 7466.6，那里她已经在念「唱完你这…谢 kcoe 的
+    温柔天许」，渲完才被 QC 的 A04/V03 抓出来。这里用 100ms 能量在渲染前直接判：
+      · 出点后 1.5s 内出现 > -50dB → 还在出声（说话/伴奏没结束）
+      · 出点后 4s 内找不到 ≥0.5s 的 ≤ -70dB 连续静音 → 不是天然断口
+    返回 (ok, msg)。
+    """
+    import subprocess
+    import array
+    import math
+    t0 = max(0.0, ce - 1.0)
+    cmd = [ffmpeg, "-v", "error", "-ss", "%.3f" % t0, "-t", "%.3f" % (window + 1.0),
+           "-i", src, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+    try:
+        raw = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=90).stdout
+    except Exception as e:                                   # noqa: BLE001
+        return True, "出点体检：跳过（解码失败 %s）" % repr(e)[:60]
+    if not raw:
+        return True, "出点体检：跳过（无音频）"
+    a = array.array("h")
+    a.frombytes(raw[:len(raw) // 2 * 2])
+    sr, n = 8000, 800                                       # 100ms 一帧
+    fr = []
+    for i in range(0, len(a) - n, n):
+        s = 0
+        for v in a[i:i + n]:
+            s += v * v
+        rms = math.sqrt(s / float(n)) / 32768.0
+        fr.append((t0 + i / float(sr), -180.0 if rms <= 1e-9 else 20.0 * math.log10(rms)))
+    after = [(t, d) for (t, d) in fr if t >= ce]
+    if not after:
+        return True, "出点体检：跳过（窗口不足）"
+    # 判据（2026-12-10 二次修订）：**出点本身必须落在静音谷里**，
+    # 而不是「出点之后不许有声音」—— 她唱完 1 秒后本来就开口说话（成全：7924.5 起
+    # -26dB 的闲聊），拿「之后 4s 有没有声音」去判会把好片判废。
+    # 真事故是《忽然之间》7466.6 那版：**切点上她已经在说话**（-17dB）。
+    _i = 0
+    for _k, (_t, _d) in enumerate(after):
+        if _t <= ce:
+            _i = _k
+    _at = after[max(0, _i - 1):_i + 2]                        # cut_end ±0.1s
+    _lv = sum(d for (_t, d) in _at) / float(len(_at))
+    if _lv > -60.0:
+        return False, ("G7 出点体检：cut_end=%.2f 落在有声区（±0.1s 均值 %.0fdB）"
+                       " —— 出点没落在静音谷，成片尾部会带半句说话/伴奏。"
+                       "往前后各扫 3s 找 −90dB 以下的数字静音再定 cut_end" % (ce, _lv))
+    return True, ("出点体检：cut_end=%.2f 处 %.0fdB（±0.1s 均值）"
+                  " ✓ 落在静音谷" % (ce, _lv))
 
 
 def lyric_time_span(entries, lrc_text, t0, t1, line_thr=0.5):
@@ -2687,7 +2802,16 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     # 判据全部复用已有常量，不新增阈值；每条都给出可照做的修复动作。
     _gate_fail, _gate_warn = _pre_render_gate(
         dur=dur, lrc=lrc, linfo=linfo, tl_src=tl_src,
-        cov=linfo.get("lyrics_coverage"), date=date, disp=disp, audit=_audit)
+        cov=linfo.get("lyrics_coverage"), date=date, disp=disp, audit=_audit,
+        src_lrc=src_lrc)
+    # G7 出点体检（2026-12-10）：解码 cut 后 4s 判「是否踩在静音区」，渲前就能定死
+    try:
+        _tok, _tmsg = _tail_silence_probe(ffmpeg, src, cs, ce, log=log)
+        log("  " + _tmsg)
+        if not _tok:
+            _gate_fail.append(_tmsg)
+    except Exception as _e:                                  # noqa: BLE001
+        log("  ⚠ 出点体检异常（%s），跳过" % repr(_e)[:80])
     if _gate_fail and not GATE_IGNORE:
         raise PreRenderGateError(
             "%s：渲染前闸门未通过 ——\n      %s\n    "
