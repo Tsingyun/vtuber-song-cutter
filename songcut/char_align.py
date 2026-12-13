@@ -20,10 +20,15 @@
 """
 import difflib
 import io
+import json
 import os
 import re
 import subprocess
 import sys
+
+import numpy as np
+
+from songcut import memo
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
@@ -60,6 +65,10 @@ def _get_paraformer():
 def _audio_tag(mp3_path):
     """切片缓存目录名：文件名 + 音频体积/修改时间。
 
+    ⚠ 现管线已**不再落盘切片**（`timed_chars` / `slide_verify` 改成内存切片），
+      本函数只为 `archive/` 下的一次性脚本保留；新代码请用 `_audio_fp`
+      （内容指纹，重渲不变、切点一动就失效）。
+
     ⚠ 只用文件名会在「同一天改了切点、成品同名重出」时命中**上一轮的**滑窗/逐字
       缓存：新音频没被识别，QC 却拿旧音频的识别结果给新片打分。
       2026-11-27《五块钱的伞》切点后移 0.87s 复渲，滑窗立刻报「中位 +1.23s」假
@@ -78,18 +87,34 @@ def timed_chars(mp3_path, workdir, merge_gap=0.18, min_run=0.6, log=_log):
     """成片音频 → [(time_s, ch)]，时间相对 mp3 起点；按 VAD 细乐句分段识别。
 
     返回 None 表示模型/音频不可用（上游应降级到别的通路）。
+
+    ⚠ 切片**不落盘**：原先每段 `ffmpeg -ss ... -t ... -i mp3 segNNN.wav` 一次
+    （一首歌 56~62 次），再让 FunASR 用 ffmpeg 把 wav 读回来一次 —— 两遍都是纯
+    进程启动开销。现在整段解码一次、内存切片直接喂模型（实测 text / timestamp
+    与传文件逐字节一致，见 _tmp/exp_asr_ts.py）。
     """
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import vocal_activity as VA
 
     if not os.path.exists(mp3_path):
         return None
+    # 跨进程结果缓存：逐字识别是纯函数（同一份 mp3 + 同一组参数 → 同一串字），
+    # 但一次约 10~15s。改布局重渲这首歌时音频内容一个字都没变，重算纯浪费。
+    _ck = None
+    _fp = memo.content_key(mp3_path)
+    if _fp:
+        _ck = memo.make_key(sys.modules[__name__],
+                            [_fp, "%.3f" % merge_gap, "%.3f" % min_run])
+        _d = memo.load("chars", _ck)
+        if isinstance(_d, list) and _d:
+            log("  字符级识别: 复用上次结果（%d 字，输入未变）" % len(_d))
+            return [(float(_t), str(_c)) for _t, _c in _d]
     x = VA.load_audio(mp3_path)
     if x is None or len(x) == 0:
         return None
     total = len(x) / VA.SR
     try:
-        runs, _sal, _t = VA.detect_phrases(x, merge_gap=merge_gap, min_run=min_run)
+        runs = VA.runs_of(mp3_path, merge_gap=merge_gap, min_run=min_run)
     except Exception as e:
         log("  ⚠ 乐句检测失败（%s）" % e)
         return None
@@ -102,27 +127,17 @@ def timed_chars(mp3_path, workdir, merge_gap=0.18, min_run=0.6, log=_log):
         log("  ⚠ Paraformer 不可用（%s）" % e)
         return None
 
-    # ⚠ 目录必须按音频隔离：workdir 在同一场次的所有歌之间是共享的，段文件若按
-    #   c000.wav 命名并「存在即复用」，第二首会直接读到第一首的切片 —— 识别出的是
-    #   别首歌的文本，LCS 只匹配得上寥寥几行（11/22《快乐的扑满》实测只剩 5/38）。
-    _tag = _audio_tag(mp3_path)
-    segdir = os.path.join(workdir, "_tmp_char", _tag)
-    os.makedirs(segdir, exist_ok=True)
+    x16 = VA.load_audio(mp3_path, sr=16000)
     chars, nseg, nfail = [], 0, 0
     for k, (s, e) in enumerate(runs):
         a, b = max(0.0, s - PAD), min(total, e + PAD_TAIL)
-        w = os.path.join(segdir, "c%03d.wav" % k)
-        if not os.path.exists(w):
-            rc = subprocess.call([FFMPEG, "-y", "-v", "error", "-ss", "%.3f" % a,
-                                  "-t", "%.3f" % (b - a), "-i", mp3_path,
-                                  "-ar", "16000", "-ac", "1", w],
-                                 stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-            if rc != 0:
-                nfail += 1
-                continue
+        i0, i1 = max(0, int(round(a * 16000))), min(len(x16), int(round(b * 16000)))
+        if i1 - i0 < 160:
+            nfail += 1
+            continue
+        seg = np.ascontiguousarray(x16[i0:i1], dtype=np.float32)
         try:
-            r = model.generate(input=w, output_timestamp=True, batch_size_s=60)
+            r = model.generate(input=seg, output_timestamp=True, batch_size_s=60)
         except Exception:
             nfail += 1
             continue
@@ -140,6 +155,8 @@ def timed_chars(mp3_path, workdir, merge_gap=0.18, min_run=0.6, log=_log):
     log("  字符级识别: %d 段（失败 %d）→ %d 字，覆盖 %.1f~%.1fs"
         % (nseg, nfail, len(chars),
            chars[0][0] if chars else -1, chars[-1][0] if chars else -1))
+    if chars and _ck:
+        memo.save("chars", _ck, [[float(_t), str(_c)] for _t, _c in chars])
     return chars or None
 
 
@@ -388,6 +405,33 @@ def _rewrite(lrc, rows, new_t):
     return "\n".join(out).strip()
 
 
+def _audio_fp(path):
+    """音频内容指纹（切片缓存目录名）。
+
+    ⚠ 不能用 mtime：同一切点重渲一次 mtime 就变，320 个切片 + 320 次 ASR 全部重跑
+      （实测 `_tmp_slide` 里同一个 mp3 因 mtime 不同堆了 5 份、共 88MB）。
+    ⚠ 也不能只用文件名：切点改了、成品同名重出时会命中**上一轮**的识别结果，
+      拿旧音频的文本给新片打分（2026-11-27《五块钱的伞》假 BLOCK 就是这么来的）。
+    用 size + 首尾各 32KB 的 md5：libmp3lame 是确定性的，同内容必同指纹；
+    切点动 0.05s、编码参数变了，size 与首尾都会变 → 自动失效。
+    """
+    import hashlib
+    p = os.path.abspath(path)
+    try:
+        st = os.stat(p)
+    except OSError:
+        return re.sub(r"[^\w.-]+", "_", os.path.basename(path))[:50]
+    h = hashlib.md5()
+    h.update(("%d|" % st.st_size).encode())
+    with io.open(p, "rb") as f:
+        h.update(f.read(32768))
+        if st.st_size > 65536:
+            f.seek(-32768, os.SEEK_END)
+            h.update(f.read(32768))
+    base = re.sub(r"[^\w.-]+", "_", os.path.basename(path))[:50]
+    return "%s_%s" % (base, h.hexdigest()[:16])
+
+
 def slide_verify(lrc_text, mp3_path, workdir, win=1.5, hop=0.75, log=_log):
     """时间轴独立验收：滑窗 ASR 逐窗文本 → 每行「首次出现」时刻 → 与 LRC 比。
 
@@ -398,12 +442,20 @@ def slide_verify(lrc_text, mp3_path, workdir, win=1.5, hop=0.75, log=_log):
 
     返回 {judged, hit_rate, median_dev, p90_dev, fails}；median_dev 是本片
     「歌词比实际演唱早/晚多少」的中位数，绝对值 > 1.0s 即判整体错位。
+
+    ⚠ 判据只认 CJK 字符（`_cjk`/`_score`），英文/纯假名歌词一行都判不出来：
+      实测 12/13《Kiss Me》整首跑完 320 窗、50.9s，最后 devs 为空直接返回。
+      所以在切片之前先看「有没有能被判定的行」，一行都没有就直接返回
+      （判据结果本来也是 judged=0，等价）。
     """
-    import subprocess
     rows = _parse_lrc(lrc_text)
     info = {"judged": 0, "hit_rate": None, "median_dev": None,
             "p90_dev": None, "fails": []}
     if len(rows) < 4 or not os.path.exists(mp3_path):
+        return info
+    if not any(len(_cjk(txt)) >= 3 for (_t, txt) in rows):
+        info["reason"] = "歌词无可判定的中文字（英文/假名歌），滑窗验收不适用"
+        log("  滑窗验收：跳过（%s）" % info["reason"])
         return info
     total = 0.0
     try:
@@ -416,45 +468,71 @@ def slide_verify(lrc_text, mp3_path, workdir, win=1.5, hop=0.75, log=_log):
     if total <= 0:
         return info
 
-    # 同样按音频隔离（理由见 timed_chars）：滑窗是固定网格，跨首复用会直接串音。
-    _tag = _audio_tag(mp3_path)
+    # 网格是固定参数（win/hop）的纯函数 → 窗口文本可以按音频内容复用。
+    _tag = _audio_fp(mp3_path)
     d = os.path.join(workdir, "_tmp_slide", _tag)
     os.makedirs(d, exist_ok=True)
-    wins, t, i = [], 0.0, 0
+    cache_p = os.path.join(d, "texts.json")
+    times = []
+    t = 0.0
     while t + win <= total + 0.01:
-        w = os.path.join(d, "s%04d.mp3" % i)
-        if not os.path.exists(w):
-            rc = subprocess.call([FFMPEG, "-y", "-v", "error", "-ss", "%.2f" % t,
-                                  "-t", "%.2f" % win, "-i", mp3_path,
-                                  "-ar", "16000", "-ac", "1", w],
-                                 stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-            if rc != 0:
-                break
-        wins.append((t, w))
+        times.append(round(t, 3))
         t += hop
-        i += 1
-    if not wins:
+    if not times:
         return info
-    try:
-        from songcut import ctc_align as CA
-        model = CA._get_model()
-    except Exception as e:
-        log("  ⚠ 验收模型不可用（%s）" % e)
-        return info
-    texts = []
-    for k in range(0, len(wins), 8):
-        batch = wins[k:k + 8]
+    texts = None
+    if os.path.exists(cache_p):
         try:
-            res = model.generate(input=[b[1] for b in batch], language="auto",
-                                 use_itn=False, batch_size_s=120)
+            c = json.load(io.open(cache_p, encoding="utf-8"))
+            if (c.get("win") == win and c.get("hop") == hop
+                    and len(c.get("texts") or []) == len(times)):
+                texts = c["texts"]
+                log("  滑窗验收：复用识别结果（%d 窗，%s）"
+                    % (len(texts), os.path.basename(d)))
         except Exception:
-            res = []
-        for j in range(len(batch)):
-            s = ""
-            if j < len(res):
-                s = re.sub(r"<\|[^|]*\|>", "", res[j].get("text") or "").strip()
-            texts.append(s)
+            texts = None
+    if texts is None:
+        try:
+            from songcut import ctc_align as CA
+            import vocal_activity as VA
+            model = CA._get_model()
+        except Exception as e:
+            log("  ⚠ 验收模型不可用（%s）" % e)
+            return info
+        x16 = VA.load_audio(mp3_path, sr=16000)
+        if len(x16) == 0:
+            return info
+        texts = []
+        step = 8                    # 一批 8 窗：模型内部 batch_size_s=120 是按时长切的
+        for k in range(0, len(times), step):
+            batch, keep = [], []
+            for j in range(k, min(k + step, len(times))):
+                i0 = int(round(times[j] * 16000))
+                i1 = min(len(x16), int(round((times[j] + win) * 16000)))
+                if i1 - i0 < 160:
+                    continue
+                batch.append(np.ascontiguousarray(x16[i0:i1], dtype=np.float32))
+                keep.append(j)
+            if not batch:
+                texts.extend([""] * (min(k + step, len(times)) - k))
+                continue
+            try:
+                res = model.generate(input=batch, language="auto",
+                                     use_itn=False, batch_size_s=120)
+            except Exception:
+                res = []
+            for j in range(min(k + step, len(times)) - k):
+                s = ""
+                if j < len(res):
+                    s = re.sub(r"<\|[^|]*\|>", "", res[j].get("text") or "").strip()
+                texts.append(s)
+        try:
+            io.open(cache_p, "w", encoding="utf-8", newline="").write(json.dumps(
+                {"win": win, "hop": hop, "texts": texts,
+                 "at": __import__("time").strftime("%Y-%m-%d %H:%M:%S")},
+                ensure_ascii=False))
+        except OSError:
+            pass
 
     devs = []
     prev_hit = -1e9
@@ -477,7 +555,7 @@ def slide_verify(lrc_text, mp3_path, workdir, win=1.5, hop=0.75, log=_log):
         same = (txt.strip() == prev_txt.strip())
         lo = max(t_row - 6.0, prev_hit + (2.5 if same else 0.3))
         first = None
-        for i, (ws, _p) in enumerate(wins):
+        for i, ws in enumerate(times):
             if ws > t_row + 6.0:
                 break
             if ws + win < lo:

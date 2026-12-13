@@ -28,6 +28,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from songcut import config as CFG      # noqa: E402
+from songcut import memo               # noqa: E402
 
 FF = CFG.ffmpeg()
 SR = 22050
@@ -45,7 +46,38 @@ DEFAULT = dict(
 )
 
 
-def load_audio(path, sr=SR, ss=0.0, t=None):
+def _file_key(path):
+    """(绝对路径, mtime_ns, size)：源文件换了就自动失效，不认路径之外的东西。"""
+    p = os.path.abspath(path)
+    st = os.stat(p)
+    return (p, st.st_mtime_ns, st.st_size)
+
+
+_AUDIO_CACHE = {}          # key -> ndarray（**只读**，调用方不得原地修改）
+_PHRASE_CACHE = {}         # key -> (runs, sal, times)
+_CACHE_MAX = 4             # 一首歌里最多同时留着几个不同音频（22050 + 16000 各一份就够）
+
+
+def _cache_put(box, k, v):
+    if len(box) >= _CACHE_MAX:
+        box.pop(next(iter(box)))         # FIFO 淘汰，容量小到不需要 LRU
+    box[k] = v
+    return v
+
+
+def load_audio(path, sr=SR, ss=0.0, t=None, use_cache=True):
+    """ffmpeg 直出单声道 float32。
+
+    use_cache=True 时按 (路径, mtime, size, 采样率) 复用同一进程内已解码的结果：
+    一首歌的分析链里 `ctc_align` / `char_align` 会对同一份 mp3 各读一遍，
+    而它们要的采样率只有 22050 与 16000 两种 —— 重复解码纯属浪费。
+    ⚠ 返回数组**只读**：它是共享对象，原地修改会污染后续调用方。
+    `ss`/`t` 给了就一定是新解码（切片场景本来就不该缓存）。
+    """
+    if use_cache and not ss and not t:
+        k = _file_key(path) + (sr,)
+        if k in _AUDIO_CACHE:
+            return _AUDIO_CACHE[k]
     cmd = [FF, "-v", "error"]
     if ss:
         cmd += ["-ss", "%.3f" % ss]
@@ -54,7 +86,64 @@ def load_audio(path, sr=SR, ss=0.0, t=None):
         cmd += ["-t", "%.3f" % t]
     cmd += ["-vn", "-ar", str(sr), "-ac", "1", "-f", "f32le", "-"]
     raw = subprocess.run(cmd, capture_output=True).stdout
-    return np.frombuffer(raw, dtype=np.float32)
+    y = np.frombuffer(raw, dtype=np.float32)
+    if use_cache and not ss and not t:
+        _cache_put(_AUDIO_CACHE, k, y)
+    return y
+
+
+def phrases_of(path, sr=SR, **kw):
+    """`load_audio(path)` + `detect_phrases()` 的缓存版：返回 (runs, sal, times)。
+
+    同一首 mp3 的乐句边界在 ctc_align / char_align 里被算了 3 遍（每遍 HPSS 约 12s），
+    结果与参数完全一致 —— 这里按 (文件, 采样率, 参数) 复用。
+    """
+    k = _file_key(path) + (sr, tuple(sorted(kw.items())))
+    if k in _PHRASE_CACHE:
+        return _PHRASE_CACHE[k]
+    x = load_audio(path, sr=sr)
+    if len(x) == 0:
+        return [], np.zeros(0), np.zeros(0)
+    r = detect_phrases(x, sr=sr, **kw)
+    return _cache_put(_PHRASE_CACHE, k, r)
+
+
+def runs_of(path, sr=SR, **kw):
+    """只要人声乐句边界（runs）的缓存版：进程内复用 + 跨进程磁盘缓存。
+
+    三个消费方（ctc_align._load_runs / ctc_align.fine_phrases / char_align.timed_chars）
+    都只用 runs，没人用 sal/times —— 所以磁盘上只存 runs（几百个二元组，几 KB），
+    不存 MB 级的显著度曲线。HPSS 一遍约 12s：改一次布局重渲这首歌时
+    这些输入一个字都没变，重算纯属浪费，这也是「局部重跑」最常踩的一段。
+    """
+    k = _file_key(path) + (sr, tuple(sorted(kw.items())))
+    if k in _PHRASE_CACHE:
+        return _PHRASE_CACHE[k][0]
+    ck = None
+    _fp = memo.content_key(path)
+    if _fp:
+        ck = memo.make_key(sys.modules[__name__],
+                           [_fp, sr] + ["%s=%r" % kv for kv in sorted(kw.items())])
+        _d = memo.load("runs", ck)
+        if isinstance(_d, list):          # [] 也是合法结果（确实没检出乐句）
+            _runs = [(float(a), float(b)) for a, b in _d]
+            _cache_put(_PHRASE_CACHE, k, (_runs, np.zeros(0), np.zeros(0)))
+            return _runs
+    x = load_audio(path, sr=sr)
+    if len(x) == 0:
+        _cache_put(_PHRASE_CACHE, k, ([], np.zeros(0), np.zeros(0)))
+        return []
+    runs, sal, times = detect_phrases(x, sr=sr, **kw)
+    _cache_put(_PHRASE_CACHE, k, (runs, sal, times))
+    if ck:
+        memo.save("runs", ck, [[float(a), float(b)] for a, b in runs])
+    return runs
+
+
+def clear_cache():
+    """清空进程内音频缓存（改完音频要重算时用；正常管线不需要调用）。"""
+    _AUDIO_CACHE.clear()
+    _PHRASE_CACHE.clear()
 
 
 def salience_curve(x, sr=SR, **kw):

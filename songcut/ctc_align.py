@@ -23,17 +23,17 @@ legato 连唱乐句内部行起点无法用 run 起点单点测量，裁判自�
   align_lrc(lrc_text, mp3_path, workdir, log=None) -> (new_lrc, info) | (None, info)
   info: {"ok": bool, "reason": str, "n_words": int, "match_ratio": float, ...}
 """
+import hashlib
 import io
-import json
 import os
 import re
-import subprocess
 import sys
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 from songcut import config as CFG      # noqa: E402
+from songcut import memo               # noqa: E402
 
 FFMPEG = CFG.ffmpeg()
 PAD = 0.45          # 乐句段前缓冲（覆盖换气/咬字前沿）
@@ -42,6 +42,7 @@ MIN_SEG = 1.2       # 忽略过短的乐句段
 MATCH_MIN = 0.55    # LRC 文本匹配率下限（低于则放弃，走降级）
 
 _model = None       # 模块级缓存：批量多首共用一次加载
+ASR_SR = 16000      # ASR 输入的采样率（FunASR 要求）
 
 
 def _log(*a):
@@ -62,33 +63,51 @@ def _load_runs(mp3_path):
     """人声乐句检测（纯音频裁判级边界）"""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import vocal_activity as VA
-    x = VA.load_audio(mp3_path)
-    runs, _sal, _times = VA.detect_phrases(x)
-    total = len(x) / VA.SR
+    runs = VA.runs_of(mp3_path)
+    total = len(VA.load_audio(mp3_path)) / VA.SR
     return runs, total
 
 
-def _asr_words(runs, mp3_path, total, tmpdir):
-    """逐乐句段 ASR，返回字级 [(char, start, end)] 全局时间轴"""
+def _asr_input(path):
+    """取 16k 单声道 float32 数组（同文件在本进程内只解码一次）。"""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import vocal_activity as VA
+    return VA.load_audio(path, sr=ASR_SR)
+
+
+def _seg_audio(x16, sr, a, b):
+    """按秒切内存切片。返回 float32 数组（下游直接喂模型，不落盘）。
+
+    为什么不落盘：FunASR 的 `generate(input=<文件>)` 走 torchaudio，本机缺
+    torchcodec → 每次都 fallback 起一个 `ffmpeg -threads 0 -i ... -f s16le -`
+    子进程（实测一首歌 442 次、24s）。传 ndarray 走 `torch.from_numpy`，
+    实测 text / words / timestamp 与传文件**逐字节一致**（_tmp/exp_asr_ts.py）。
+    """
     import numpy as np
-    import soundfile  # noqa: F401  确认可用
-    os.makedirs(tmpdir, exist_ok=True)
+    i0 = max(0, int(round(a * sr)))
+    i1 = min(len(x16), int(round(b * sr)))
+    if i1 - i0 < 160:
+        return None
+    return np.ascontiguousarray(x16[i0:i1], dtype=np.float32)
+
+
+def _asr_words(runs, mp3_path, total, tmpdir=None):
+    """逐乐句段 ASR，返回字级 [(char, start, end)] 全局时间轴。
+
+    tmpdir 保留在签名里只为兼容旧调用点，**不再落盘切片**（见 `_seg_audio`）。
+    """
     model = _get_model()
+    x16 = _asr_input(mp3_path)
     words = []
-    seg_dir = tmpdir
     for k, (s, e) in enumerate(runs):
         if e - s < MIN_SEG:
             continue
         a, b = max(0.0, s - PAD), min(total, e + PAD_TAIL)
-        w = os.path.join(seg_dir, "seg%03d.wav" % k)
-        rc = subprocess.call([FFMPEG, "-y", "-v", "error", "-ss", "%.3f" % a,
-                              "-t", "%.3f" % (b - a), "-i", mp3_path,
-                              "-ar", "16000", "-ac", "1", w],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if rc != 0:
+        seg = _seg_audio(x16, ASR_SR, a, b)
+        if seg is None:
             continue
         try:
-            res = model.generate(input=w, cache={}, language="auto",
+            res = model.generate(input=seg, cache={}, language="auto",
                                  use_itn=False, output_timestamp=True,
                                  batch_size_s=60)
         except Exception:
@@ -307,33 +326,32 @@ def fine_phrases(mp3_path, workdir, merge_gap=0.18, min_run=0.6, log=_log):
     通常就是 1~2 行歌词；再对每段单独识别，文本与时间同时到位。
     实测《小跳蛙》34 段 / 每段 1~3 行，逐行锚点从 13 个增加到 25 个。
     """
-    import soundfile
+    import soundfile  # noqa: F401  确认可用
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import vocal_activity as VA
-    x = VA.load_audio(mp3_path)
-    total = len(x) / VA.SR
-    runs, _sal, _t = VA.detect_phrases(x, merge_gap=merge_gap, min_run=min_run)
+    _ck = None
+    _fp = memo.content_key(mp3_path)
+    if _fp:
+        _ck = memo.make_key(sys.modules[__name__],
+                            ["fine", _fp, "%.3f" % merge_gap, "%.3f" % min_run])
+        _d = memo.load("finephrases", _ck)
+        if isinstance(_d, list) and _d:
+            log("  细片段: 复用上次结果（%d 段，输入未变）" % len(_d))
+            return [(float(_s), float(_e), str(_t)) for _s, _e, _t in _d]
+    runs = VA.runs_of(mp3_path, merge_gap=merge_gap, min_run=min_run)
     if len(runs) < 4:
         return []
+    total = len(VA.load_audio(mp3_path)) / VA.SR
     model = _get_model()
-    # ⚠ 按音频隔离：workdir 在同场次各首之间共享，p000.wav 若「存在即复用」，
-    #   第二首会读到第一首的切片并识别出别首歌的文本（2026-11-24《快乐的扑满》
-    #   实测锚点从 38 掉到 5）。
-    _tag = re.sub(r"[^\w.-]+", "_", os.path.basename(mp3_path))[:60]
-    seg_dir = os.path.join(workdir, "_tmp_phrase", _tag)
-    os.makedirs(seg_dir, exist_ok=True)
+    x16 = _asr_input(mp3_path)
     out = []
     for k, (s, e) in enumerate(runs):
         a, b = max(0.0, s - PAD), min(total, e + PAD_TAIL)
-        w = os.path.join(seg_dir, "p%03d.wav" % k)
-        rc = subprocess.call([FFMPEG, "-y", "-v", "error", "-ss", "%.3f" % a,
-                              "-t", "%.3f" % (b - a), "-i", mp3_path,
-                              "-ar", "16000", "-ac", "1", w],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if rc != 0:
+        seg = _seg_audio(x16, ASR_SR, a, b)
+        if seg is None:
             continue
         try:
-            res = model.generate(input=w, cache={}, language="auto",
+            res = model.generate(input=seg, cache={}, language="auto",
                                  use_itn=False, batch_size_s=60)
         except Exception:
             continue
@@ -344,11 +362,37 @@ def fine_phrases(mp3_path, workdir, merge_gap=0.18, min_run=0.6, log=_log):
         out.append((round(s, 2), round(e, 2), txt))
     log("  细片段: %d 段 / %d 段有文本（换气切分 %.2fs）"
         % (len(out), sum(1 for _s, _e, t in out if t), merge_gap))
+    if out and _ck:
+        memo.save("finephrases", _ck,
+                  [[float(_s), float(_e), _t] for _s, _e, _t in out])
     return out
 
 
 def align_lrc(lrc_text, mp3_path, workdir, log=_log):
-    """主入口。返回 (new_lrc, info)；失败时 new_lrc=None。"""
+    """主入口（带跨进程结果缓存）。返回 (new_lrc, info)；失败时 new_lrc=None。
+
+    缓存理由：这是整条链里最贵的一步（实测 10~28s/首），而它是纯函数 ——
+    同一份成片 mp3 + 同一份歌词正文，结果一定相同。改布局重渲时两者都没变，
+    重算纯属浪费。「对齐失败」这个结论也一起缓存：失败同样是确定性计算结果，
+    重跑仍然要花 10s（判据/参数改了 → mod_ver 的源码哈希变 → 自动重算）。
+    """
+    _ck = None
+    _fp = memo.content_key(mp3_path)
+    if _fp:
+        _ck = memo.make_key(sys.modules[__name__],
+                            ["align", _fp,
+                             hashlib.sha1((lrc_text or "").encode("utf-8")).hexdigest()[:12]])
+        _d = memo.load("ctcalign", _ck)
+        if isinstance(_d, list) and len(_d) == 2:
+            log("  CTC对齐: 复用上次结果（输入未变，跳过强制对齐）")
+            return _d[0], dict(_d[1] or {})
+    _res, _info = _align_lrc_impl(lrc_text, mp3_path, workdir, log=log)
+    if _ck:
+        memo.save("ctcalign", _ck, [_res, _info])
+    return _res, _info
+
+
+def _align_lrc_impl(lrc_text, mp3_path, workdir, log=_log):
     info = {"ok": False, "reason": "", "n_words": 0, "match_ratio": 0.0}
     lines = _parse_lrc(lrc_text or "")
     if len(lines) < 4:
@@ -364,8 +408,7 @@ def align_lrc(lrc_text, mp3_path, workdir, log=_log):
         return None, info
     log("  CTC对齐: 乐句 %d 个" % len(runs))
     try:
-        words = _asr_words(runs, mp3_path, total,
-                           os.path.join(workdir, "_tmp_ctcseg"))
+        words = _asr_words(runs, mp3_path, total)
     except Exception as ex:
         info["reason"] = "SenseVoice 失败: %s" % ex
         return None, info
