@@ -3516,6 +3516,11 @@ def main():
                         _md = re.search(r"中位偏差\s*([+-]?[0-9.]+)s", _so)
                         _mp = re.search(r"残差 P90 ([0-9.]+)s", _so)
                         _p90q = float(_mp.group(1)) if _mp else 9.9
+                        # 覆盖率闸门（2026-12-14）：日语歌 FunASR 转写与歌词字面几乎对不上，
+                        # 修羅場 实测只匹配到 85/1037 字（8%），中位 +2.57 全是错配噪声，
+                        # 而 P90 1.99 刚好卡在判据线上 -> 误拦好片。覆盖率低就不许下结论。
+                        _mc = re.search(r"LCS 覆盖率\s*([0-9.]+)%", _so)
+                        _cov = float(_mc.group(1)) if _mc else 100.0
                         if _md is None:
                             log("  G8 轴复测：无法反推（多为英文歌/短句），放行不拦")
                         else:
@@ -3524,7 +3529,10 @@ def main():
                             # ⚠ 中位只有在「逐行残差干净」时才可信：日语念白/重复副歌会让
                             # drift_check 的 LCS 反推整段漂移（12/13 修羅場 P90 3.49s、中位
                             # +1.95s，而滑窗 16 行给的是 +0.00s）。P90 差就直接降级成提示。
-                            if abs(_off) > 0.60 and _p90q <= 2.0:
+                            if _cov < 30.0:
+                                log("    （LCS 覆盖率仅 %.0f%%，字面匹配不足，中位 %+.2fs 判为噪声，不拦）"
+                                    % (_cov, _off))
+                            elif abs(_off) > 0.60 and _p90q <= 2.0:
                                 _qb = entry.get("qc") or {}
                                 _qb.setdefault("blockers", []).append({
                                     "id": "G8", "name": "歌词轴独立复测",
