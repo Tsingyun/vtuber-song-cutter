@@ -2557,12 +2557,18 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
 
     # 3.2 片头静音保障：确保开头 ~1s 静音（不足则插入），避免"一进来就是伴奏"
     #
-    # SONGCUT_HEAD_PAD=0：**不补**这段静音。成片的音轨出声点 = cover_sec + head_pad，
-    # 补 1s 静音就等于「封面结束后还要再静 1 秒」——观众看到的是切过去了却没声音的
-    # 空档（§172）。需要「封面第 3 秒落地即出声」时把该变量设 0。
+    # SONGCUT_HEAD_PAD=0（现为默认）：**不补**这段静音。成片的音轨出声点 = cover_sec
+    # + head_pad，补 1s 静音就等于「封面结束后还要再静 1 秒」——观众看到的是切过去了
+    # 却没声音、画面还定格在首帧的空档（§172 / §210 实测 1~2s）。
+    # 「封面第 3 秒落地即出声即运动」现在就是默认行为。
     # ⚠ 必须在 _ensure_head_silence 之前判断：那个函数会**改写 mp3 文件**，
     #   先补再改 head_pad 会让音轨多出一段静音且时间轴对不上。
-    _hp_env = (os.environ.get("SONGCUT_HEAD_PAD") or "").strip()
+    # SONGCUT_HEAD_PAD 默认 0（2026-12-14 改）：补静音会把切点内容整体推后
+    # head_pad 秒，而渲染器为保住音画同步只能「冻结首帧」等它 → 观众看到的是
+    # 「封面切走后画面定格 1~2 秒才出声」。12/13 三首实测定格 1.635 / 1.000 /
+    # 1.928s，正是各自 head_pad。§172 已定：静音期只应存在于封面之内，
+    # 正片第一帧就要有声有动。要旧的「补 ~1s 起手」时显式传 SONGCUT_HEAD_PAD=1.0。
+    _hp_env = (os.environ.get("SONGCUT_HEAD_PAD") or "0").strip()
     if _hp_env:
         try:
             head_pad = max(0.0, float(_hp_env))
