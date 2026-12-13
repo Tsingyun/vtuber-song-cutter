@@ -964,7 +964,7 @@ def run_qc(mp4, *, entry=None, lrc_text=None, ref_lrc_text=None, ffmpeg=None,
     _lt = [float(r["t"]) for r in rows] if rows else None
     # 片尾渐隐 + 纯黑保持：这段按设计就是「越走越黑、最后静止」，必须从黑帧/卡顿判定里排除，
     # 否则每首正常出片都会被 V03/V04 判成缺陷（§178）。
-    _tail_guard = 0.0
+    _tail_guard = 3.5     # 兜底：manifest 缺字段时也不会误判 V03（缺字段时也不会误判 V03）
     if float(entry.get("tail_sec") or 0) > 0:
         _tail_guard = (float(entry.get("tail_sec") or 0)
                        + float(entry.get("fade_sec") or 2.6) + 0.2)

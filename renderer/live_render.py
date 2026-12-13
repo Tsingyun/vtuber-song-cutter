@@ -1513,7 +1513,7 @@ class LiveRenderer:
                 # 一进正片就该有歌词可读；旧版乘 PREHEAT_SEC 系数后，25s 前奏里
                 # 前 22s 整列 alpha=0，右侧一片空白。改为全程常显，只留 0.4s 淡入，
                 # 免得切出封面时硬闪。
-                _tc = t + self.head_pad
+                _tc = t          # 入参已是正片时间（双重 head_pad 平移修复后）
                 _fin = 1.0 if _tc <= 0 else min(1.0, _tc / LYR_PREHEAT_FADE)
                 base = (0.70 if i == 0 else 0.20 + 0.30 * math.exp(-i / 1.7)) * _fin
             elif i < idx:
@@ -1687,7 +1687,13 @@ class LiveRenderer:
         # 结果是整轴歌词比人声早 head_pad 秒（§180 实测 0.935s：第二行换行落在 22.52，
         # 而正确位置是 3.0+0.935+19.52=23.46）。
         tl = t - self.head_pad
-        idx = self._update_motion(tl)
+        # ⚠ 2026-12-13 事故：歌词轴（lrc）已经是**正片时间**（出片侧 _shift_lrc 加过
+        # head_pad，QC 侧同样是 rows.t + cover 的绝对口径）。这里再传 tl（又减一次
+        # head_pad）→ 歌词整轴晚 head_pad 秒：12/13 三首分别晚 1.635 / 1.000 / 1.928s，
+        # 用户听感「全慢 1 秒以上」。而 QC 的 L09 拿成片音频（含 head_pad）比同一份轴，
+        # 两边同偏 → 恒报 0，完美自证。歌词一律用 t；tl 只留给源解码/轨迹。
+        # 双重 head_pad 平移（已修）
+        idx = self._update_motion(t)
         ctx = self.ctx
         self.fbo.use()
         ctx.clear(*BG, 1.0)
@@ -1737,7 +1743,7 @@ class LiveRenderer:
         self._quad("vid", PANEL_X, 0, PANEL_W, SH)
 
         # ---- 歌词
-        self._draw_lyrics(tl, idx)
+        self._draw_lyrics(t, idx)
 
         # ---- 底部
         self._draw_footer(t)
@@ -2066,7 +2072,13 @@ class LiveRenderer:
             return
         t = (i - self.cover_frames) * self.dt
         tl = t - self.head_pad
-        idx = self._update_motion(tl)
+        # ⚠ 2026-12-13 事故：歌词轴（lrc）已经是**正片时间**（出片侧 _shift_lrc 加过
+        # head_pad，QC 侧同样是 rows.t + cover 的绝对口径）。这里再传 tl（又减一次
+        # head_pad）→ 歌词整轴晚 head_pad 秒：12/13 三首分别晚 1.635 / 1.000 / 1.928s，
+        # 用户听感「全慢 1 秒以上」。而 QC 的 L09 拿成片音频（含 head_pad）比同一份轴，
+        # 两边同偏 → 恒报 0，完美自证。歌词一律用 t；tl 只留给源解码/轨迹。
+        # 双重 head_pad 平移（已修）
+        idx = self._update_motion(t)
         ctx = self.ctx
         if not getattr(self, "_still_src", False):
             self._load_still_source(t)
@@ -2092,7 +2104,7 @@ class LiveRenderer:
         self.tex_amb[self._amb_i].use(0)
         self._quad("bg", 0, 0, SW, SH)
         self._draw_video(t)
-        self._draw_lyrics(tl, idx)
+        self._draw_lyrics(t, idx)
         self._draw_footer(t)
         # 与 render_frame 保持一致：正片头 COVER_IN_SEC 从 COVER_OUT_ALPHA 亮度提亮。
         # 静帧路径漏掉这段会让「封面→正片」在静帧里看成硬切，误导调试（§170/§172）。

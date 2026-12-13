@@ -3379,6 +3379,23 @@ def main():
             if os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1048576 and not args.force:
                 log("  成品已存在，跳过（--force 可强制重渲）")
                 _skipped = True
+                # ⚠ 跳过分支必须把上一轮的坐标字段捞回来（2026-12-13 事故）：
+                # 否则 manifest 里 head_pad / cover_sec / tail_sec 全丢 → QC 的
+                # tail_guard 归零（片尾渐隐黑场被 V03 判 BLOCK），L09 的 cover
+                # 补偿也丢（轴偏差量不出来）——「三首全绿但实际全慢」的一半原因。
+                if os.path.exists(mf):
+                    try:
+                        for _s in json.load(io.open(mf, encoding="utf-8")).get("songs", []):
+                            if _s.get("title") == disp and _s.get("mp4"):
+                                ref_extra = {k: _s[k] for k in
+                                             ("cut_start", "cut_end", "head_pad",
+                                              "cover_sec", "tail_sec", "fade_sec",
+                                              "artist", "album", "album_year",
+                                              "orig_duration_s", "note")
+                                             if k in _s}
+                                break
+                    except Exception:
+                        pass
             else:
                 if args.raw_cut:
                     t0 = time.time()
@@ -3472,6 +3489,52 @@ def main():
                     log("  ⚠ 自检运行失败（不影响出片）：%s" % str(e)[:160])
             elif not QC:
                 log("  自检：不可用（songcut.qc 导入失败：%s）" % str(_QC_IMPORT_ERR)[:120])
+            # ── G8 歌词轴独立复测（2026-12-13 事故后新增）────────────────────
+            # 为什么必须单独一道：L09 的锚点来自 vocal_activity（纯音频），而修羅場
+            # 的轴正是「吸附到 vocal_activity 乐句起点」建出来的——两者同源，整轴
+            # 晚 0.96s 时一起偏，QC 全绿放行，用户听到的却是「歌词慢了 1 秒」。
+            # lrc_drift_check 走「窗口 ASR 文本 ↔ 歌词字符序列」的 LCS 反推，与轴
+            # 不同源，能直接量出整轴常数偏移（本次实测 +0.96s，与听感吻合）。
+            # 纯英文歌会报「没有可用歌词行」→ 记日志不拦（判据不适用）。
+            if QC and not getattr(args, "no_qc", False):
+                _lrc_side = os.path.splitext(out_mp4)[0] + ".lrc"
+                if os.path.exists(_lrc_side):
+                    try:
+                        _np = subprocess.run(
+                            [sys.executable, os.path.join("tools", "lrc_drift_check.py"),
+                             "--media", out_mp4, "--lrc", _lrc_side,
+                             "--pad", "%.3f" % float(entry.get("cover_sec") or 0.0)],
+                            capture_output=True, text=True, encoding="utf-8",
+                            errors="replace")
+                        _so = (_np.stdout or "") + (_np.stderr or "")
+                        _md = re.search(r"中位偏差\s*([+-]?[0-9.]+)s", _so)
+                        _mp = re.search(r"残差 P90 ([0-9.]+)s", _so)
+                        _p90q = float(_mp.group(1)) if _mp else 9.9
+                        if _md is None:
+                            log("  G8 轴复测：无法反推（多为英文歌/短句），放行不拦")
+                        else:
+                            _off = float(_md.group(1))
+                            log("  G8 轴复测：整轴中位 %+.2fs（独立 ASR 反推，非同一检测器）" % _off)
+                            # ⚠ 中位只有在「逐行残差干净」时才可信：日语念白/重复副歌会让
+                            # drift_check 的 LCS 反推整段漂移（12/13 修羅場 P90 3.49s、中位
+                            # +1.95s，而滑窗 16 行给的是 +0.00s）。P90 差就直接降级成提示。
+                            if abs(_off) > 0.60 and _p90q <= 2.0:
+                                _qb = entry.get("qc") or {}
+                                _qb.setdefault("blockers", []).append({
+                                    "id": "G8", "name": "歌词轴独立复测",
+                                    "detail": "整轴中位 %+.2fs（阈值 0.60）——轴与人声不同步" % _off,
+                                    "fix": "按该偏移整轴平移 segments/ov_<歌名>.lrc 后重渲"})
+                                _qb["n_block"] = _qb.get("n_block", 0) + 1
+                                _qb["passed"] = False
+                                entry["qc"] = _qb
+                                qc_fail += 1
+                                log("    ✗ G8 歌词轴整轴偏 %+.2fs → 拦（不交付）" % _off)
+                            elif abs(_off) > 0.35:
+                                if _p90q > 2.0:
+                                    log("      （P90 %.2fs 偏大，逐行匹配噪声高，仅供参考）" % _p90q)
+                                log("    ⚠ G8 轴偏差 %+.2fs（>0.35，未达拦截线，留意听感）" % _off)
+                    except Exception as _e:
+                        log("  ⚠ G8 轴复测失败（不影响出片）：%s" % str(_e)[:120])
             manifest["songs"].append(entry)
 
     # 4. 清理：视频验证通过后删除 MP3 与临时文件（--keep-mp3 可保留）
