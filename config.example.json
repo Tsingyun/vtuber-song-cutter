@@ -26,6 +26,12 @@
     "watermark": ""
   },
 
+  "entry": {
+    "_comment": "正式演唱切入点检测（RULES §213）。version: legacy=旧链(能量/音乐帧启发式) | v3=事件识别 | compare=只输出差异不改切点。可用环境变量 SONGCUT_ENTRY_VERSION 覆盖；params 是 v3 参数覆盖（键见 songcut/entry_detector_v3.py 的 DEFAULTS）。",
+    "version": "v3",
+    "params": {}
+  },
+
   "runtime": {
     "node": "",
     "node_modules_path": "",

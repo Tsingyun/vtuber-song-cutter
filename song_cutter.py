@@ -51,6 +51,7 @@ from songcut import wave_refine                       # noqa: E402  波形边界
 from songcut import decor_pick                        # noqa: E402  标题装饰方案自动匹配
 from songcut import timeline_sync                     # noqa: E402  切入点检测 + 时间轴同步
 from songcut import intro_start                       # noqa: E402  前奏起点（原曲对齐，权威）
+from songcut import entry_detector_v3 as ENTRY3       # noqa: E402  正式演唱切入点 v3（事件识别）
 from songcut import spec as SPEC                     # noqa: E402  成片规格唯一真源（RULES §86）
 from songcut import style as STYLE_SRC               # noqa: E402  风格 A/B 的唯一真源（RULES §112）
 try:
@@ -85,6 +86,9 @@ PLAYER_PAGE = os.environ.get("SONGCUT_PLAYER_PAGE") or "index.html"
 # gpu = moderngl 显卡直算 + NVENC（仅 A 唱片 index.html，实测 4K60 72ms/帧 → 15ms/帧）；
 # live = 主播实时画面版式（面部居中裁切 + Apple Music 式歌词滚动），同为显卡直算。
 RENDERER = os.environ.get("SONGCUT_RENDERER") or "browser"
+# 只到切点/时间轴/MP3 为止，不渲染（--no-render，调试切入点专用）：
+# 验证切入点或歌词轴改动时，没必要为每首歌等 3~4 分钟渲染，更不能覆盖已有成片。
+NO_RENDER = False
 # 风格：A=唱片（index.html）/ B=手书（index_pv.html + 风格弧线 + 人物挂点 + JIZURA）。
 # --style 是高层入口：一个名字同时决定版式与三个可选层，不必在命令行里手拼
 # --player-page/--arc/--live/--jz（漏一个就静默降级，这正是 11-01 的事故原因）。
@@ -2477,6 +2481,60 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     except Exception as _e:
         log("  前奏起点: 跳过（%s）" % (str(_e) or repr(_e))[:120])
 
+    # 2.48 正式演唱切入点 v3（2026-12-13）—— RULES §213
+    #   上面 1.5 / 2.2 / 2.45 三步问的都是同一类问题：「这段音频像不像音乐」。
+    #   而「先放一遍/两遍试听，再从头正式唱」里，试听与正片是**同一份伴奏文件**：
+    #   编曲、chroma、甚至指纹完全一致 —— 任何音乐性判据在这类场次上必然失效
+    #   （实测 12/13《Kiss Me》试听 3 次、《修羅場》2 次，《シュガー》直接把
+    #   试听切进了成片）。v3 换了一个问题：**哪一次伴奏能在时间上接住后面那段
+    #   持续演唱**（时长判据 + 「按停/重放」取代判据，见 entry_detector_v3）。
+    #   它只产出建议；采不采纳由 ENTRY_DETECTOR_VERSION 决定，人工核定永远最高优先。
+    _e3, _e3_ver = None, ENTRY3.version()
+    if _e3_ver != "legacy":
+        if _ex_s is not None:
+            log("  切入点 v3: 人工核定 %.2f 优先 → 跳过自动检测" % cs)
+        else:
+            try:
+                _od3 = linfo.get("netease_duration_ms")
+                _od3 = (float(_od3) / 1000.0) if _od3 else seg.get("orig_duration_s")
+                _e3 = ENTRY3.detect(
+                    ffmpeg, src, seg["start"], seg["end"],
+                    lrc_text=(src_lrc or lrc or ""),
+                    srt_entries=srt_entries or [],
+                    official_dur=(float(_od3) if _od3 else None),
+                    json_path=os.path.join(out_dir, base + ".entry_v3.json"),
+                    timeline_out=os.path.join(out_dir, base + ".entry_v3.txt"),
+                    log=log)
+            except Exception as _e:
+                log("  切入点 v3: 异常跳过（%s）→ 沿用 %.2f"
+                    % ((str(_e) or repr(_e))[:120], cs))
+                _e3 = None
+            if _e3 and _e3.get("ok"):
+                _new3 = float(_e3["cut_start"])
+                _d3 = _new3 - cs
+                if _e3_ver == "compare":
+                    # compare：只报差异，**不动切点**（新旧必须用同一原始音频与时间范围）
+                    log("  切入点 v3（compare·不改切点）: legacy %.2f / v3 %.2f → "
+                        "差 %+.2fs；置信度 %.2f/%s（%s）"
+                        % (cs, _new3, _d3, _e3["confidence"], _e3["level"],
+                           base + ".entry_v3.txt"))
+                elif abs(_d3) >= 0.02:
+                    log("  切入点 v3: 采信 %.2f → %.2f（%+.2fs，置信度 %.2f/%s）%s"
+                        % (cs, _new3, _d3, _e3["confidence"], _e3["level"],
+                           "  ⚠ 需人工复核" if _e3.get("need_review") else ""))
+                    cs = _new3
+                    # 轴口径（§210）：歌词/人声锚点都是**绝对时刻**，只有切点边界变，
+                    # 所以把 _intro 的 cut_start 同步换掉 —— 轴随切点整体平移。
+                    if _intro:
+                        _intro["cut_start"] = cs
+                else:
+                    log("  切入点 v3: 与现切点一致（%.2f，差 %+.3fs）" % (cs, _d3))
+                for _n3 in (_e3.get("notes") or []):
+                    log("  切入点 v3 · %s" % _n3)
+            elif _e3:
+                log("  切入点 v3: 未采纳（%s）→ 沿用启发式 %.2f"
+                    % ((_e3.get("reason") or "检测失败")[:120], cs))
+
     # 2.5 原曲分析（默认执行）：全曲 DTW 速度比 + 局部互相关校正锚点。
     #     产出 ①精确伴奏结束点（尾部切点 = 乐句结束 + 余韵）②歌词时间轴。
     #     ⚠ 用 fetch_name + 抓取到的演唱版歌手下载原曲 —— 她唱的是哪版就对齐哪版；
@@ -2907,6 +2965,22 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     _album, _album_year = resolve_album(
         workdir, seg["title_guess"], artist,
         (_ref_info or {}).get("sid") if (_ref_info or {}).get("ok") else None, seg)
+    if NO_RENDER:
+        # --no-render（调试切入点专用）：切点/轴/MP3/封面都已定稿，到此为止。
+        # 用闸门异常退出，主流程按「本首不出片」处理并保留已有成片记录，
+        # 不覆盖 cuts/ 下已渲好的视频，也不用等 3~4 分钟渲染。
+        raise PreRenderGateError(
+            "[--no-render] 切点/时间轴已定稿，跳过渲染：%.2f → %.2f（%.1fs），"
+            "歌词轴 %s，%d 行\n"
+            "   入口来源：%s\n"
+            "   轴文件：%s\n"
+            "   决定：%s"
+            % (cs, ce, ce - cs, tl_src, len([x for x in (lrc or "").splitlines() if x.strip()]),
+               ("v3 置信度 %.2f/%s%s" % (_e3["confidence"], _e3["level"],
+                                         "（需人工复核）" if _e3.get("need_review") else ""))
+               if (_e3 and _e3.get("ok")) else ("人工核定" if _ex_s is not None else "启发式链路"),
+               os.path.basename(lrc_snap) if lrc_snap else "（未落盘）",
+               base + ".entry_v3.txt" if _e3 else "（未启用 v3）"))
     job = {
         "playerDir": _PLAYER_DIR,
         "page": PLAYER_PAGE,
@@ -3052,6 +3126,14 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
                                 if linfo.get("netease_duration_ms") else None),
             "onset": round(onset_abs, 3) if onset_abs else None,
             "entry_shift": round(cs - ref["cut_start"], 3),
+            # v3 检测摘要（台账用）：切点由谁定、置信度多少、是否需复核
+            "entry_v3": ({"cut_start": round(float(_e3["cut_start"]), 3),
+                          "confidence": _e3.get("confidence"),
+                          "level": _e3.get("level"),
+                          "need_review": bool(_e3.get("need_review")),
+                          "version": _e3_ver,
+                          "reason": (_e3.get("reason") or "")[:80]}
+                         if (_e3 and _e3.get("ok")) else None),
             "timeline_source": tl_src, "timeline": tl_brief,
             "lyrics_source": linfo.get("lyrics_source"),
             "cover_source": linfo.get("cover_source"),
@@ -3164,6 +3246,8 @@ def main():
                          "不够 → 自动降级 P=1（约 1.8 GB 峰值，慢约 33%%）；连 P=1 都不够则渲染前直接报错。"
                          "同时给了 --pages 时以 --pages 为准")
     ap.add_argument("--raw-cut", action="store_true", help="旧档：直接切源视频画面（不做播放器渲染）")
+    ap.add_argument("--no-render", action="store_true",
+                    help="调试切入点专用：切点/歌词轴/MP3 定稿后停下，不渲染不覆盖已有成片")
     ap.add_argument("--ignore-gate", action="store_true",
                     help="渲染前闸门只警告不拦截（应急放行；成片可能不符规格）")
     ap.add_argument("--allow-no-lrc", action="store_true",
@@ -3198,6 +3282,7 @@ def main():
     global OUT_RES, OUT_BITRATE, PERF_NO, OUT_ENCODER, OUT_PRESET, LRC_OVERRIDE, OUT_VCODEC
     global OUT_PAGES, AUTO_PAGES, GATE_IGNORE, GATE_ALLOW_NO_LRC, PLAYER_PAGE, STYLE
     global ARC_ENABLED, LIVE_JSON, JZ_JSON, RENDERER
+    global NO_RENDER
     if getattr(args, "style", None) and getattr(args, "player_page", None):
         raise SystemExit("--style 与 --player-page 只能二选一："
                          "--style 是高层入口（一个名字管版式 + 三个可选层），"
@@ -3216,6 +3301,7 @@ def main():
     JZ_JSON = getattr(args, "jz", "") or ""
     if getattr(args, "renderer", None):
         RENDERER = args.renderer
+    NO_RENDER = bool(getattr(args, "no_render", False))
     if RENDERER == "gpu" and "pv" in (PLAYER_PAGE or "").lower():
         log("[render] --renderer gpu 只支持 A 唱片（index.html）；B 手书自动回退 browser")
         RENDERER = "browser"
