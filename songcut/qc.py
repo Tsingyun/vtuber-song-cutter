@@ -167,7 +167,7 @@ def grab_windows(ffmpeg, path, starts, win, w=192, h=108):
             capture_output=True)
         buf = p.stdout
         n = len(buf) // (w * h)
-        if n == 0:
+        if p.returncode or n == 0:
             out[s] = None
             continue
         arr = np.frombuffer(buf[:n * w * h], dtype=np.uint8).reshape(n, h, w)
@@ -190,7 +190,6 @@ def parse_lrc(text):
             continue
         end = max(marks) if marks else t
         rows.append({"t": t, "text": plain, "marks": marks, "end": end})
-    rows.sort(key=lambda r: r["t"])
     return rows
 
 
@@ -674,6 +673,9 @@ def check_lyrics(rows, raw_text, ref_rows, dur, x=None, sr=22050, cover=0.0):
     # L04 时间戳单调
     bad = [(i, rows[i]["t"], rows[i + 1]["t"])
            for i in range(len(rows) - 1) if rows[i + 1]["t"] < rows[i]["t"] - 1e-6]
+    for i, row in enumerate(rows):
+        bad.extend((i, a, b) for a, b in zip([row["t"]] + row["marks"], row["marks"])
+                   if b < a - 1e-6)
     out.append(Finding("L04", "歌词", "时间轴单调", BLOCK if bad else PASS, not bad,
                        "逆序 %d 处%s" % (len(bad), ("；例 L%d %s→%s" %
                                                   (bad[0][0] + 1, fmt_t(bad[0][1]), fmt_t(bad[0][2]))
@@ -840,12 +842,39 @@ def check_lyrics(rows, raw_text, ref_rows, dur, x=None, sr=22050, cover=0.0):
                                 "MAE_PASS": TH["anchor_mae_pass"], "MAE_WARN": TH["anchor_mae_warn"]},
                                "整体偏移 → DTW 错锚/斜率跑飞，改走 CTC；单行偏差 → 检查该行时间戳"))
     except Exception as e:                      # pragma: no cover
-        out.append(Finding("L09", "歌词", "歌词与音频对齐", WARN, False,
+        out.append(Finding("L09", "歌词", "歌词与音频对齐", BLOCK, False,
                            "判分异常：%s" % str(e)[:120], {}, "检查 vocal_activity/verify_sync 依赖"))
     return out
 
 
 # ── 汇总 ────────────────────────────────────────────────────────────────
+def highlight_checks(ffmpeg, mp4, times):
+    """Sample motion in the live layout's active lyric band near line changes.
+
+    Scroll is a proxy for a focus change, not text recognition.
+    """
+    candidates = [round(t * 60) for a, t, b in zip(times, times[1:], times[2:])
+                  if min(t - a, b - t) >= 2]
+    if not candidates:
+        return []
+    starts = [candidates[i] - 60 for i in np.linspace(
+        0, len(candidates) - 1, min(5, len(candidates)), dtype=int)]
+    frames = grab_windows(ffmpeg, mp4, starts, 120)
+    offsets = []
+    for arr in frames.values():
+        if arr is None or len(arr) < 120:
+            return [Finding("L10", "歌词", "高亮抽帧", BLOCK, False,
+                            "换行窗口解码失败", {}, "检查成片帧数")]
+        roi = arr[:, 27:41, 110:182].astype(float)
+        motion = np.abs(np.diff(roi, axis=0)).mean(axis=(1, 2))
+        if motion.max() > 3 * max(float(np.median(motion)), .01):
+            offsets.append(round((int(motion.argmax()) + 1 - 60) / 60, 3))
+    ok = len(offsets) == len(starts) and all(abs(d) <= .60 for d in offsets)
+    return [Finding("L10", "歌词", "高亮区换行抽测", PASS if ok else WARN, ok,
+                    "抽测 %d 处，高亮区运动峰偏移 %s 秒" % (len(starts), offsets),
+                    {"offset_s": offsets}, "运动峰无法识别文字，请人工核查异常换行")]
+
+
 def run_qc(mp4, *, entry=None, lrc_text=None, ref_lrc_text=None, ffmpeg=None,
            windows=12, win=10, seed=20260930, src_audio=None, src_ss=0.0, deep=False,
            want_w=None, want_h=None, tmp_dir=None):
@@ -961,7 +990,10 @@ def run_qc(mp4, *, entry=None, lrc_text=None, ref_lrc_text=None, ffmpeg=None,
             findings.append(Finding("A02", "音频", "音频可解码", BLOCK, False,
                                     "解码失败：%s" % str(e)[:160], {}, "成片音轨损坏，重新混流"))
 
-    _lt = [float(r["t"]) for r in rows] if rows else None
+    cover = float(entry.get("cover_sec") or 0)
+    _lt = [float(r["t"]) + cover for r in rows] if rows else None
+    if _lt and entry.get("renderer", "").startswith("player"):
+        findings.extend(highlight_checks(ffmpeg, mp4, _lt))
     # 片尾渐隐 + 纯黑保持：这段按设计就是「越走越黑、最后静止」，必须从黑帧/卡顿判定里排除，
     # 否则每首正常出片都会被 V03/V04 判成缺陷（§178）。
     _tail_guard = 3.5     # 兜底：manifest 缺字段时也不会误判 V03（缺字段时也不会误判 V03）

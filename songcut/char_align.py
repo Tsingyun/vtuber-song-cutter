@@ -77,8 +77,7 @@ def _audio_tag(mp3_path):
     """
     base = re.sub(r"[^\w.-]+", "_", os.path.basename(mp3_path))[:50]
     try:
-        st = os.stat(mp3_path)
-        return "%s_%d_%d" % (base, st.st_size, int(st.st_mtime))
+        return base + "_" + _audio_fp(mp3_path)
     except OSError:
         return base
 
@@ -94,7 +93,7 @@ def timed_chars(mp3_path, workdir, merge_gap=0.18, min_run=0.6, log=_log):
     与传文件逐字节一致，见 _tmp/exp_asr_ts.py）。
     """
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import vocal_activity as VA
+    from songcut import vocal_activity as VA
 
     if not os.path.exists(mp3_path):
         return None
@@ -406,30 +405,10 @@ def _rewrite(lrc, rows, new_t):
 
 
 def _audio_fp(path):
-    """音频内容指纹（切片缓存目录名）。
-
-    ⚠ 不能用 mtime：同一切点重渲一次 mtime 就变，320 个切片 + 320 次 ASR 全部重跑
-      （实测 `_tmp_slide` 里同一个 mp3 因 mtime 不同堆了 5 份、共 88MB）。
-    ⚠ 也不能只用文件名：切点改了、成品同名重出时会命中**上一轮**的识别结果，
-      拿旧音频的文本给新片打分（2026-11-27《五块钱的伞》假 BLOCK 就是这么来的）。
-    用 size + 首尾各 32KB 的 md5：libmp3lame 是确定性的，同内容必同指纹；
-    切点动 0.05s、编码参数变了，size 与首尾都会变 → 自动失效。
-    """
-    import hashlib
-    p = os.path.abspath(path)
-    try:
-        st = os.stat(p)
-    except OSError:
-        return re.sub(r"[^\w.-]+", "_", os.path.basename(path))[:50]
-    h = hashlib.md5()
-    h.update(("%d|" % st.st_size).encode())
-    with io.open(p, "rb") as f:
-        h.update(f.read(32768))
-        if st.st_size > 65536:
-            f.seek(-32768, os.SEEK_END)
-            h.update(f.read(32768))
-    base = re.sub(r"[^\w.-]+", "_", os.path.basename(path))[:50]
-    return "%s_%s" % (base, h.hexdigest()[:16])
+    key = memo.content_key(path)
+    if not key:
+        raise FileNotFoundError(path)
+    return key
 
 
 def slide_verify(lrc_text, mp3_path, workdir, win=1.5, hop=0.75, log=_log):
@@ -494,7 +473,7 @@ def slide_verify(lrc_text, mp3_path, workdir, win=1.5, hop=0.75, log=_log):
     if texts is None:
         try:
             from songcut import ctc_align as CA
-            import vocal_activity as VA
+            from songcut import vocal_activity as VA
             model = CA._get_model()
         except Exception as e:
             log("  ⚠ 验收模型不可用（%s）" % e)

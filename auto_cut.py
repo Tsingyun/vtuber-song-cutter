@@ -332,17 +332,17 @@ def build_candidates(entries, llm_win, workdir, use_llm=True, cfg=None):
     """
     cands, seen = [], set()
 
-    def add(name, src, lines=None):
-        key = lyric_locate.norm(name)
-        if not key or key in seen:
+    def add(name, src, lines=None, span=None):
+        key = (lyric_locate.norm(name), span)
+        if not key[0] or key in seen:
             return
         seen.add(key)
-        cands.append({"name": name, "src": src, "lines": lines or []})
+        cands.append({"name": name, "src": src, "lines": lines or [], "span": span})
 
     if use_llm:
         for _st, _en, lines in llm_win:
             for c in lyric_locate.identify_by_lines(lines)[:3]:
-                add(c["name"], "lyric-search", lines)
+                add(c["name"], "lyric-search", lines, (_st, _en))
     try:
         lib = json.load(io.open(SC.SONG_LIB_JSON, encoding="utf-8"))
         names = [x.get("song_name") for x in lib if x.get("song_name")]
@@ -521,6 +521,9 @@ def verify_candidate(cand, entries, workdir):
         return item, False
     # locate 后做延尾扩展：唱完一遍后隔 ~30s 加唱重复副歌的场景，span 曾被截断
     # 在第一遍结尾（《昨日青空》2026-10-08 误杀，115.5s/278s=42% 被硬拒）。
+    if cand.get("span"):
+        lo, hi = cand["span"]
+        entries = [e for e in entries if lo - 30 <= e[0] <= hi + 30]
     loc = lyric_locate.extend_loc(entries, lrc, lyric_locate.locate(entries, lrc))
     if not loc:
         item["notes"].append("歌词在整场转写中未找到匹配片段（本场很可能没唱这首）")
@@ -713,7 +716,7 @@ def dedupe(items):
 def write_report(rep_dir, date, rep):
     os.makedirs(rep_dir, exist_ok=True)
     p = os.path.join(rep_dir, "%s.json" % date)
-    io.open(p, "w", encoding="utf-8").write(json.dumps(rep, ensure_ascii=False, indent=1))
+    delivery.atomic_json(p, rep)
     songs = rep.get("songs") or []
     md = os.path.join(rep_dir, "LOG.md")
     new = not os.path.exists(md)
@@ -769,7 +772,7 @@ def main():
 
     # ── 1. 找录播 ──────────────────────────────────────────────
     try:
-        src = SC.find_video(date)
+        sources = SC.find_video(date, all_sessions=True)
     except FileNotFoundError as e:
         SC.log("未找到录播：%s" % e)
         rep["errors"].append("未找到录播：" + str(e))
@@ -777,15 +780,42 @@ def main():
         print(json.dumps(rep, ensure_ascii=False, indent=1))
         print("报告 → %s" % p)
         return 2
+    upstream = [] if args.asr else find_upstream_srt(date)
+    pairs = SC.pair_sessions(sources, upstream)
+    rep["sessions"] = []
+    rep["recording"]["found"] = True
+    for src, srts in pairs.items():
+        part = {"recording": {"path": src, "found": True}, "singing": {"detected": False},
+                "songs": [], "outputs": [], "errors": [], "rejected": []}
+        try:
+            if upstream and not srts:
+                raise ValueError("无唯一匹配字幕，请核对场次或用 --asr")
+            _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, part)
+        except Exception as exc:
+            part["errors"].append(str(exc))
+        rep["sessions"].append(part)
+        for key in ("songs", "outputs", "errors", "rejected"):
+            rep[key].extend(part[key])
+    if len(sources) == 1:
+        rep.update(rep["sessions"][0])
+    else:
+        rep["singing"]["detected"] = bool(rep["songs"])
+    complete = all(part.get("status") == "completed" for part in rep["sessions"])
+    rep["status"] = "completed" if complete else "incomplete"
+    rep["elapsed_s"] = round(time.time() - t_begin, 1)
+    print("报告 →", write_report(rep_dir, date, rep))
+    return 0 if complete else 3
+
+
+def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
     vinfo = probe_video(ffprobe, src)
     rep["recording"] = {"found": True, "path": src, **vinfo}
     SC.log("录播：%s（%.0fs / %dMB）" % (os.path.basename(src), vinfo["duration_s"], vinfo["size_mb"]))
 
     # ── 2. 转写 ────────────────────────────────────────────────
-    srts = [] if args.asr else SC.match_srts_to_video(find_upstream_srt(date), src)
     if not srts:
-        tag = os.path.splitext(os.path.basename(src))[0][:14]
-        out_dir = SC.SRT_DIR or os.path.join(workdir, "transcript")
+        tag = SC.session_tag(src)
+        out_dir = os.path.join(workdir, "transcript")
         os.makedirs(out_dir, exist_ok=True)
         out_srt = os.path.join(out_dir, "%s-%s.srt" % (date.replace("-", ""), tag))
         SC.log("无上游转写 → 自建 FunASR 分块转写（chunk=%.0fs）" % args.chunk)
@@ -794,9 +824,7 @@ def main():
         except Exception as e:
             SC.log("转写失败：%s" % e)
             rep["errors"].append("转写失败：" + str(e)[:300])
-            p = write_report(rep_dir, date, rep)
-            print("报告 → %s" % p)
-            return 1
+            return
         rep["transcript"] = {"source": "asr", **st}
         srts = [out_srt]
         SC.log("转写完成：%d 句 / %d 字，音乐块 %d（%.0fs），耗时 %.0fs"
@@ -818,7 +846,7 @@ def main():
             entries = [e for e in entries if e[0] <= _vdur]
             SC.log("⚠ 转写跨度 %.0fs > 录播 %.0fs（本支录播只是该场前半段）→ 截断 %d→%d 句"
                    % (entries[-1][1] if entries else 0, _vdur, _n0, len(entries)))
-        tag = os.path.splitext(os.path.basename(srt_path))[0][:14]
+        tag = SC.session_tag(srt_path)
         SC.log("--- 场次 %s：%d 句转写 ---" % (tag, len(entries)))
         # 唱歌环节关键词扫描（第 49 条）：与 LLM 完全独立的文本通道，成本 ≈ 0
         for _s in scan_sing_sections(entries):
@@ -1033,13 +1061,6 @@ def main():
     complete = bool(verified_all and not rep["errors"] and not args.no_cut
                     and all(it.get("output") for it in verified_all))
     rep["status"] = "completed" if complete else "incomplete"
-    rep["elapsed_s"] = round(time.time() - t_begin, 1)
-    p = write_report(rep_dir, date, rep)
-    SC.log("=== 全自动歌切结束：唱歌环节=%s，核验通过 %d 首，出片 %d 个 ==="
-           % (rep["singing"]["detected"], len(verified_all), len(rep["outputs"])))
-    print(json.dumps(rep, ensure_ascii=False, indent=1))
-    print("报告 → %s" % p)
-    return 0 if complete else 3
 
 
 if __name__ == "__main__":

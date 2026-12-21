@@ -47,10 +47,10 @@ DEFAULT = dict(
 
 
 def _file_key(path):
-    """(绝对路径, mtime_ns, size)：源文件换了就自动失效，不认路径之外的东西。"""
-    p = os.path.abspath(path)
-    st = os.stat(p)
-    return (p, st.st_mtime_ns, st.st_size)
+    key = memo.content_key(path)
+    if not key:
+        raise FileNotFoundError(path)
+    return (key,)
 
 
 _AUDIO_CACHE = {}          # key -> ndarray（**只读**，调用方不得原地修改）
@@ -68,7 +68,7 @@ def _cache_put(box, k, v):
 def load_audio(path, sr=SR, ss=0.0, t=None, use_cache=True):
     """ffmpeg 直出单声道 float32。
 
-    use_cache=True 时按 (路径, mtime, size, 采样率) 复用同一进程内已解码的结果：
+    use_cache=True 时按 (内容指纹, 采样率) 复用同一进程内已解码的结果：
     一首歌的分析链里 `ctc_align` / `char_align` 会对同一份 mp3 各读一遍，
     而它们要的采样率只有 22050 与 16000 两种 —— 重复解码纯属浪费。
     ⚠ 返回数组**只读**：它是共享对象，原地修改会污染后续调用方。

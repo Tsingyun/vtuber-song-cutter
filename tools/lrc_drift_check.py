@@ -60,7 +60,8 @@ def parse_lrc(text):
             continue
         t = int(ms[0][0]) * 60 + float(ms[0][1])
         rows.append((t, body))
-    rows.sort(key=lambda x: x[0])
+    if any(b[0] < a[0] for a, b in zip(rows, rows[1:])):
+        raise ValueError("歌词时间逆序")
     return rows
 
 
@@ -80,17 +81,16 @@ def _ffmpeg():
     return CFG.ffmpeg() or "ffmpeg"
 
 
-def slice_windows(media, hop, win, total):
+def slice_windows(media, hop, win, total, key=None):
     ff = _ffmpeg()
-    st = os.stat(media)
-    tag = re.sub(r"[^\w.-]+", "_", os.path.basename(media))[:40]
-    d = os.path.join(ROOT, "_tmp_drift", "%s_%d_%d_%d" % (tag, st.st_size, int(st.st_mtime), int(hop * 100)))
+    from songcut.memo import content_key
+    d = os.path.join(ROOT, "_tmp_drift", "%s_%s_%s" % (key or content_key(media), hop, win))
     os.makedirs(d, exist_ok=True)
     wins, t, i = [], 0.0, 0
     while t + win <= total:
         w = os.path.join(d, "s%04d.mp3" % i)
         if not os.path.exists(w):
-            subprocess.call([ff, "-y", "-v", "error", "-ss", "%.2f" % t, "-t", "%.2f" % win,
+            subprocess.check_call([ff, "-y", "-v", "error", "-ss", "%.2f" % t, "-t", "%.2f" % win,
                              "-i", media, "-ar", "16000", "-ac", "1", w],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wins.append((round(t, 2), w))
@@ -113,12 +113,15 @@ def transcribe(wins, cachedir):
         try:
             res = model.generate(input=[b[1] for b in batch], language="zh",
                                  use_itn=False, batch_size_s=120)
-        except Exception:
-            res = []
+        except Exception as exc:
+            raise RuntimeError("ASR failed") from exc
+        if len(res) != len(batch):
+            raise RuntimeError("ASR batch incomplete")
         for j in range(len(batch)):
             s = re.sub(r"<\|[^|]*\|>", "", res[j].get("text") or "").strip() if j < len(res) else ""
             out.append(s)
-    json.dump(out, open(cache, "w", encoding="utf-8"), ensure_ascii=False)
+    from songcut.delivery import atomic_json
+    atomic_json(cache, out)
     return out
 
 
@@ -194,6 +197,7 @@ def main():
     ap.add_argument("--median-tol", type=float, default=0.50)
     ap.add_argument("--slope-tol", type=float, default=0.02)
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--delivery", action="store_true")
     a = ap.parse_args()
 
     if not os.path.exists(a.media):
@@ -202,11 +206,19 @@ def main():
         raise SystemExit("找不到 lrc：%s" % a.lrc)
 
     rows = parse_lrc(open(a.lrc, encoding="utf-8").read())
+    if not rows and a.delivery:
+        print("G8 不适用于无中日文歌词的歌曲")
+        return 0
     if not rows:
         raise SystemExit("lrc 里没有可用歌词行")
     total = duration_of(a.media)
-    wins, cdir = slice_windows(a.media, a.hop, a.win, total)
-    texts = transcribe(wins, cdir)
+    from songcut.delivery import exclusive
+    from songcut.memo import content_key
+    os.makedirs(os.path.join(ROOT, "_tmp_drift"), exist_ok=True)
+    key = content_key(a.media)
+    with exclusive(os.path.join(ROOT, "_tmp_drift", key + ".lock")):
+        wins, cdir = slice_windows(a.media, a.hop, a.win, total, key)
+        texts = transcribe(wins, cdir)
     match, score, nchar = lcs_match(wins, texts, rows, a.win)
 
     print("媒体 %.2fs / %d 窗（hop %.2fs win %.2fs）/ 歌词 %d 行"
@@ -241,10 +253,15 @@ def main():
           % (med, slope, slope * total / 2))
     print("残差 P90 %.2fs  最大 %+.2fs" % (p90, worst))
 
+    if a.delivery:
+        if score < 0.30 * nchar or p90 > 2.0:
+            print("复测样本噪声过高，待人工复核")
+            return 5
+        a.median_tol = 0.60
     fail = []
     if abs(med) > a.median_tol:
         fail.append("整体错位 %+.2fs（容差 %.2f）" % (med, a.median_tol))
-    if abs(slope) > a.slope_tol:
+    if abs(slope) > a.slope_tol or abs(slope * (pts[-1][1] - pts[0][1])) > 1.5:
         fail.append("缩放漂移 %+.4f s/s（容差 %.3f）" % (slope, a.slope_tol))
     big = [p for p, r in zip(pts, resid) if abs(r) > 1.5]
     if len(big) >= 3:

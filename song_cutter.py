@@ -761,7 +761,7 @@ def ffprobe_json(ffprobe, path):
     return json.loads(out)
 
 
-def find_video(date, explicit=""):
+def find_video(date, explicit="", *, all_sessions=False):
     """定位当天录播（排除压缩残留，必要时回退到录播根目录）。
 
     explicit 非空时直接用它：同一天多场（下午场 + 晚上场）「最长」不代表
@@ -816,39 +816,57 @@ def find_video(date, explicit=""):
                     key=lambda x: (x[0], x[1]), reverse=True)
     for _du, _sz, _p in scored:
         log("  录播候选 %.1fs / %dMB：%s" % (_du, _sz // 1048576, os.path.basename(_p)))
-    if len(scored) > 1:
-        log("警告：有多场录播候选，取最长的一场（%.1fs）：%s"
-            % (scored[0][0], os.path.basename(scored[0][2])))
-    return scored[0][2]
+    sessions = {}
+    for _, _, path in scored:
+        sessions.setdefault(session_name(path), path)
+    if all_sessions:
+        return [sessions[k] for k in sorted(sessions)]
+    if len(sessions) != 1:
+        raise ValueError("多场录播，请指定 --src")
+    return next(iter(sessions.values()))
+
+
+def session_name(path):
+    stem = os.path.splitext(os.path.basename(path))[0].casefold()
+    return re.sub(r"_compressed$", "", stem)
+
+
+def session_tag(path):
+    import hashlib
+    return session_name(path)[:14] + "-" + hashlib.sha256(
+        session_name(path).encode()).hexdigest()[:16]
 
 
 def match_srts_to_video(srts, src):
-    """当天多场时，只保留与所选录播同一场的 SRT（按「场次标题」字面匹配）。
+    """仅接受唯一匹配。场次时间冲突时，即使标题一致也不复用。"""
+    video = session_name(src)
 
-    同一自然日可能有多场（如凌晨 0 点续场 + 晚上主场），各场 SRT 的时间轴
-    **各自从 0 开始**。若拿别场的 SRT 对所选录播定位，时间轴完全错位，
-    会把那场的内容按错误的时间切出来（2026-10-24 实测：10-23 有
-    「超级鸡马 0 点场」与「先唱唱聊聊 20 点场」两场，前者只有 2313s）。
-    """
-    if len(srts) <= 1:
-        return list(srts)
-    vbase = os.path.basename(src)
-    keep = []
-    for s in srts:
-        b = os.path.splitext(os.path.basename(s))[0]
-        b = re.sub(r"^\d{8}[-_]?", "", b)          # 去掉日期前缀 20261023-
-        b = re.sub(r"\s*\d{4}年.*$", "", b)          # 去掉「 2026年10月23日20点场」
-        b = re.sub(r"\s*\d+点场.*$", "", b)
-        title = b.strip()
-        if title and title in vbase:
-            keep.append(s)
-    if keep:
-        log("当天 %d 场转写，按录播标题匹配保留 %d 份：%s"
-            % (len(srts), len(keep), "；".join(os.path.basename(x) for x in keep)))
-        return keep
-    log("⚠ 当天 %d 场转写，无法按标题匹配所选录播，全部保留（时间轴可能错位，需人工复核）"
-        % len(srts))
-    return list(srts)
+    def parts(name):
+        hour = re.search(r"(\d{1,2})点场", name)
+        name = re.sub(r"^\d{8}[-_]?", "", name)
+        name = re.sub(r"\s*(?:\d{4}年.*|\d+点场.*)$", "", name)
+        return name.strip("-_ "), int(hour[1]) if hour else None
+
+    title, hour = parts(video)
+    exact, possible = [], []
+    for path in srts:
+        name = session_name(path)
+        other, when = parts(name)
+        if hour is not None and when is not None and hour != when:
+            continue
+        if name == video or name == session_tag(src):
+            exact.append(path)
+        elif other and (other == title or re.search(
+                r"(?:^|[-_\s])" + re.escape(other) + r"(?:$|[-_\s])", title)):
+            possible.append(path)
+    matches = exact or possible
+    return matches if len(matches) == 1 else []
+
+
+def pair_sessions(sources, srts):
+    pairs = {src: match_srts_to_video(srts, src) for src in sources}
+    used = [s for paths in pairs.values() for s in paths]
+    return {src: [s for s in paths if used.count(s) == 1] for src, paths in pairs.items()}
 
 
 def sanitize(name):
@@ -1134,8 +1152,10 @@ def _live_trans(title, lrc_text, workdir):
     if not (lrc_text or "").strip():
         return None
     try:
+        import hashlib
+        tr_key = sanitize(title)[:24] + "_" + hashlib.sha256(lrc_text.encode()).hexdigest()[:20]
         rec = LT.fetch_and_cache(title, lrc_text, Path(workdir) / "_media_cache",
-                                 key=sanitize(title)[:40] or "tr")
+                                 key=tr_key)
     except Exception as e:                     # noqa: BLE001
         log("  ⚠ 译文获取失败（%r），本片只出原文" % (e,))
         return None
@@ -1143,7 +1163,7 @@ def _live_trans(title, lrc_text, workdir):
         log("  译文：未取到（中文歌或平台无译文）→ 只出原文")
         return None
     out = os.path.join(workdir, "_media_cache",
-                       "_tr_%s.zh.lrc" % (sanitize(title)[:40] or "tr"))
+                       "_tr_%s.zh.lrc" % tr_key)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     # ⚠ 译文缓存里的时间戳是**上一版轴**的，不能直接拿来对行：
     # 本片的轴可能已经整体平移过（override 补静音 / 重核锚点），沿用旧时间戳会让
@@ -2614,9 +2634,34 @@ def main():
     if args.dry_run:
         with tempfile.TemporaryDirectory() as tmp:
             args.preview = tmp
-            return _run(args)
+            return _sessions(args)
     with delivery.exclusive(os.path.join(args.workdir, ".delivery.lock")):
+        return _sessions(args)
+
+
+def _sessions(args):
+    if args.request_file or not REC_ROOT or not SRT_DIR:
         return _run(args)
+    sources = find_video(args.date, all_sessions=True) if not args.src else [args.src]
+    if not os.path.isdir(SRT_DIR):
+        return 2
+    srts = [os.path.join(SRT_DIR, f) for f in os.listdir(SRT_DIR)
+            if f.startswith(args.date.replace("-", "")) and f.lower().endswith(".srt")]
+    pairs = pair_sessions(sources, srts)
+    args.multiple = len(sources) > 1 or len(srts) > 1
+    result = 0
+    for src, paths in pairs.items():
+        if not paths:
+            log("无唯一匹配字幕，跳过：" + src)
+            result = 2
+            continue
+        args.src, args.session_srt = src, paths[0]
+        try:
+            result = max(result, _run(args))
+        except Exception as exc:
+            log("场次失败 %s：%s" % (src, exc))
+            result = 3
+    return result
 
 
 def _run(args):
@@ -2664,7 +2709,7 @@ def _run(args):
         log("已指定 --no-kdocs：不读在线歌单表，歌名完全由转写识别 + 歌词联网核验判定")
     else:
         kdocs = fetch_kdocs_songs(getattr(args, "preview", args.workdir), force=args.refresh_kdocs)
-    expected_titles = kdocs_titles_for(kdocs, args.date) if kdocs else []
+    expected_titles = kdocs_titles_for(kdocs, args.date) if kdocs and not getattr(args, "multiple", False) else []
     if expected_titles:
         log("统计表当日歌单（%d 首）：%s" % (len(expected_titles), "、".join(expected_titles)))
     elif kdocs:
@@ -2706,7 +2751,7 @@ def _run(args):
     vinfo = ffprobe_json(ffprobe, src)
     vdur = float(vinfo["format"]["duration"])
     if not request:
-        srts = match_srts_to_video(srts, src)
+        srts = [args.session_srt]
     v = next(s for s in vinfo["streams"] if s["codec_type"] == "video")
     log("视频源：%s（%sx%s @%s，时长 %.0fs）" % (
         os.path.basename(src), v["width"], v["height"], v.get("avg_frame_rate"), vdur))
@@ -2730,15 +2775,21 @@ def _run(args):
                  "duration": round(vdur, 2)}, "songs": old}
 
     for si, srt_path in enumerate(srts, 1):
-        tag = os.path.splitext(os.path.basename(srt_path))[0][:14]
-        # 同一天两场时，前 14 个字符往往一模一样（`20261204-陪你这个猪摸鱼` /
-        # `20261204-陪你这个猪过周五` 都截成 `20261204-陪你这个猪`），后一场会把
-        # 前一场的切点缓存覆盖掉。SRT 名里的「N点场」是唯一稳定区分，补进 tag。
-        _m = re.search(r"(\d{1,2})点场", os.path.basename(srt_path))
-        if _m:
-            tag += "-%s点" % _m.group(1)
+        tag = session_tag(srt_path)
         seg_json = os.path.join(seg_dir, "%s-%s.json" % (ymd, tag))
-        log("--- 第 %d/%d 场：%s ---" % (si, len(srts), os.path.basename(srt_path)))
+        # 单场兼容历史手工切点。多场不得猜测旧短标签的归属。
+        if not getattr(args, "multiple", False) and not request and not os.path.exists(seg_json):
+            legacy = os.path.splitext(os.path.basename(srt_path))[0][:14]
+            hour = re.search(r"(\d{1,2})点场", os.path.basename(srt_path))
+            if hour:
+                legacy += "-%s点" % hour[1]
+            path = os.path.join(seg_dir, "%s-%s.json" % (ymd, legacy))
+            if os.path.exists(path):
+                with open(path, encoding="utf8") as f:
+                    cached = json.load(f)
+                if cached.get("srt", srt_path) == srt_path:
+                    seg_json = path
+        log("--- 场次：%s ---" % tag)
         if args.dry_run:
             preview = os.path.join(args.preview, os.path.basename(seg_json))
             if os.path.isfile(seg_json):
@@ -2775,6 +2826,8 @@ def _run(args):
         # ⚠ 整场 SRT 只在**本场开头**解析一次（原先写在逐首循环里，N 首就重复解析
         # N 次同一份 150 KB 文本）。produce_one 只按切点切片引用它，不修改。
         srt_entries = parse_srt(srt_path)
+        if not srt_entries:
+            raise ValueError("空字幕")
         log("转写索引：%d 条（本场共用，不逐首重读）" % len(srt_entries))
 
         selected = {id(seg) for seg in songs}
@@ -2878,50 +2931,17 @@ def _run(args):
                 if QC and not getattr(args, "no_qc", False):
                     _lrc_side = os.path.splitext(out_mp4)[0] + ".lrc"
                     if os.path.exists(_lrc_side):
-                        try:
-                            _np = subprocess.run(
-                                [sys.executable, os.path.join(ROOT, "tools", "lrc_drift_check.py"),
-                                 "--media", out_mp4, "--lrc", _lrc_side,
-                                 "--pad", "%.3f" % float(entry.get("cover_sec") or 0.0)],
-                                capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", check=True, timeout=1800)
-                            _so = (_np.stdout or "") + (_np.stderr or "")
-                            _md = re.search(r"中位偏差\s*([+-]?[0-9.]+)s", _so)
-                            _mp = re.search(r"残差 P90 ([0-9.]+)s", _so)
-                            _p90q = float(_mp.group(1)) if _mp else 9.9
-                            # 覆盖率闸门（2026-12-14）：日语歌 FunASR 转写与歌词字面几乎对不上，
-                            # 修羅場 实测只匹配到 85/1037 字（8%），中位 +2.57 全是错配噪声，
-                            # 而 P90 1.99 刚好卡在判据线上 -> 误拦好片。覆盖率低就不许下结论。
-                            _mc = re.search(r"LCS 覆盖率\s*([0-9.]+)%", _so)
-                            _cov = float(_mc.group(1)) if _mc else 100.0
-                            if _md is None:
-                                log("  G8 轴复测：无法反推（多为英文歌/短句），放行不拦")
-                            else:
-                                _off = float(_md.group(1))
-                                log("  G8 轴复测：整轴中位 %+.2fs（独立 ASR 反推，非同一检测器）" % _off)
-                                # ⚠ 中位只有在「逐行残差干净」时才可信：日语念白/重复副歌会让
-                                # drift_check 的 LCS 反推整段漂移（12/13 修羅場 P90 3.49s、中位
-                                # +1.95s，而滑窗 16 行给的是 +0.00s）。P90 差就直接降级成提示。
-                                if _cov < 30.0:
-                                    log("    （LCS 覆盖率仅 %.0f%%，字面匹配不足，中位 %+.2fs 判为噪声，不拦）"
-                                        % (_cov, _off))
-                                elif abs(_off) > 0.60 and _p90q <= 2.0:
-                                    _qb = entry.get("qc") or {}
-                                    _qb.setdefault("blockers", []).append({
-                                        "id": "G8", "name": "歌词轴独立复测",
-                                        "detail": "整轴中位 %+.2fs（阈值 0.60）——轴与人声不同步" % _off,
-                                        "fix": "按该偏移整轴平移 segments/ov_<歌名>.lrc 后重渲"})
-                                    _qb["n_block"] = _qb.get("n_block", 0) + 1
-                                    _qb["passed"] = False
-                                    entry["qc"] = _qb
-                                    raise RuntimeError("G8 未通过")
-                                    log("    ✗ G8 歌词轴整轴偏 %+.2fs → 拦（不交付）" % _off)
-                                elif abs(_off) > 0.35:
-                                    if _p90q > 2.0:
-                                        log("      （P90 %.2fs 偏大，逐行匹配噪声高，仅供参考）" % _p90q)
-                                    log("    ⚠ G8 轴偏差 %+.2fs（>0.35，未达拦截线，留意听感）" % _off)
-                        except Exception as _e:
-                            raise RuntimeError("G8 轴复测失败：%s" % _e) from _e
+                        probe = subprocess.run(
+                            [sys.executable, os.path.join(ROOT, "tools", "lrc_drift_check.py"),
+                             "--media", out_mp4, "--lrc", _lrc_side, "--delivery",
+                             "--pad", "%.3f" % float(entry.get("cover_sec") or 0.0)],
+                            capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", timeout=1800, env=dict(os.environ, PYTHONUTF8="1"))
+                        detail = (probe.stdout + probe.stderr)[-500:]
+                        log("G8 " + detail)
+                        entry["qc"]["G8"] = detail
+                        if probe.returncode:
+                            raise RuntimeError("G8 轴复测失败或待复核 rc=%s" % probe.returncode)
                 if args.no_qc or not QC or NO_RENDER or not delivery.delivered(entry):
                     raise RuntimeError("未满足交付条件")
                 entry.update(performance_id=pid, source=src, skipped=_skipped)

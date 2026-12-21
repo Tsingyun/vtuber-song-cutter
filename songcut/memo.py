@@ -21,7 +21,6 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE_ROOT = os.path.join(ROOT, "_cache")
-_FP_CACHE = {}
 _SRC_CACHE = {}
 
 
@@ -30,33 +29,15 @@ def enabled():
 
 
 def content_key(path, edges=32768):
-    """文件内容指纹：长度 + 首尾各 32KB 的 md5。
-
-    不用 mtime —— 同一切点重渲会重新编码 mp3，mtime 每跑一次都变，
-    按 mtime 做 key 等于永远不命中（实测同一首 mp3 曾因此堆了 5 份缓存）。
-    libmp3lame 是确定性的：同输入必得同字节流，所以内容指纹稳定。
-    """
-    p = os.path.abspath(path)
+    """Hash every byte, even when a replacement preserves length and mtime."""
+    h = hashlib.sha256()
     try:
-        st = os.stat(p)
-        k = (p, st.st_mtime_ns, st.st_size)
-        if k in _FP_CACHE:
-            return _FP_CACHE[k]
-        with open(p, "rb") as f:
-            head = f.read(edges)
-            if st.st_size > edges:
-                f.seek(max(0, st.st_size - edges))
-                tail = f.read(edges)
-            else:
-                tail = b""
-        h = hashlib.md5(head + b"|" + tail + b"|" + str(st.st_size).encode())
-        v = h.hexdigest()[:16]
+        with open(path, "rb") as f:
+            for buf in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(buf)
     except OSError:
         return None
-    if len(_FP_CACHE) > 32:
-        _FP_CACHE.clear()
-    _FP_CACHE[k] = v
-    return v
+    return h.hexdigest()
 
 
 def mod_ver(mod):

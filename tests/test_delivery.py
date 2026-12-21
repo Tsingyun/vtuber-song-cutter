@@ -101,3 +101,37 @@ def test_auto_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(sc, "open_log", lambda *a: None)
     monkeypatch.setattr(sc, "REC_ROOT", str(tmp_path))
     assert auto.main() != 0
+
+
+def test_review_never_rendered(run):
+    for song in run.songs:
+        song["needs_review"] = True
+    assert run("--force") != 0 and not run.calls and not run.mf.exists()
+
+
+@pytest.mark.parametrize("mode", ["review", "failed", "empty", "missing-output"])
+def test_auto_status(tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(sys, "argv", ["auto", "--no-llm", "--no-scan", "--workdir", str(tmp_path)])
+    monkeypatch.setattr(sc, "open_log", lambda *a: None)
+    monkeypatch.setattr(sc, "find_video", lambda *a, **kw: ["live.mp4"])
+    monkeypatch.setattr(auto, "probe_video", lambda *a: dict(duration_s=600, size_mb=1))
+    monkeypatch.setattr(auto, "find_upstream_srt", lambda *a: ["live.srt"])
+    monkeypatch.setattr(sc, "parse_srt", lambda *a: [(0, 2, "x")])
+    monkeypatch.setattr(auto, "build_candidates", lambda *a, **kw:
+                        [] if mode == "empty" else [{"name": "A"}])
+    monkeypatch.setattr(auto, "verify_candidate", lambda *a: (dict(
+        title="A", rough_start=0, rough_end=200, rough_start_hms="0",
+        rough_end_hms="200", overlap=.9, needs_review=mode == "review"), True))
+    calls = []
+
+    def child(cmd, **kw):
+        calls.append(cmd)
+        return auto.subprocess.CompletedProcess(cmd, int(mode == "failed"), "", "")
+    monkeypatch.setattr(auto.subprocess, "run", child)
+    assert auto.main() != 0
+    assert len(calls) == int(mode in ("failed", "missing-output"))
+    report = json.loads(next((tmp_path / "reports/auto").glob("*.json")).read_bytes())
+    if mode == "review":
+        assert report["songs"][0]["needs_review"]
+    if mode == "failed":
+        assert report["errors"]
