@@ -28,7 +28,7 @@ import sys
 
 import numpy as np
 
-from songcut import memo
+from songcut import delivery, memo
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
@@ -495,21 +495,16 @@ def slide_verify(lrc_text, mp3_path, workdir, win=1.5, hop=0.75, log=_log):
             if not batch:
                 texts.extend([""] * (min(k + step, len(times)) - k))
                 continue
-            try:
-                res = model.generate(input=batch, language="auto",
-                                     use_itn=False, batch_size_s=120)
-            except Exception:
-                res = []
+            res = model.generate(input=batch, language="auto", use_itn=False, batch_size_s=120)
+            if len(res) != len(batch):
+                raise RuntimeError("滑窗识别未完整返回")
             for j in range(min(k + step, len(times)) - k):
                 s = ""
                 if j < len(res):
                     s = re.sub(r"<\|[^|]*\|>", "", res[j].get("text") or "").strip()
                 texts.append(s)
         try:
-            io.open(cache_p, "w", encoding="utf-8", newline="").write(json.dumps(
-                {"win": win, "hop": hop, "texts": texts,
-                 "at": __import__("time").strftime("%Y-%m-%d %H:%M:%S")},
-                ensure_ascii=False))
+            delivery.atomic_json(cache_p, {"win": win, "hop": hop, "texts": texts})
         except OSError:
             pass
 

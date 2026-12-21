@@ -79,3 +79,7 @@ renderer/pv/vendor/*.js
 
 # 内部规则与历史经验（含本机路径/主播信息，仅本地保留，不随仓库公开）
 RULES.md
+
+# Local production locks
+.delivery.lock
+.auto.lock

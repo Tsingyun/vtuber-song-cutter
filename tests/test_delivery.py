@@ -135,3 +135,88 @@ def test_auto_status(tmp_path, monkeypatch, mode):
         assert report["songs"][0]["needs_review"]
     if mode == "failed":
         assert report["errors"]
+
+
+def test_auto_to_remake_second(run, tmp_path, monkeypatch):
+    date = "2026-01-01"
+    source = str(tmp_path / "live.mp4")
+    find = sc.find_video
+    monkeypatch.setattr(sc, "find_video", lambda date, explicit="", **kw:
+                        [source] if kw.get("all_sessions") else find(date, explicit))
+    monkeypatch.setattr(auto, "probe_video", lambda *a: dict(duration_s=600, size_mb=1))
+    monkeypatch.setattr(sys, "argv", ["auto", "--no-llm", "--no-scan",
+                                      "--date", date, "--workdir", str(tmp_path)])
+    monkeypatch.setattr(auto, "build_candidates", lambda *a, **kw:
+                        [dict(name="A", t=1), dict(name="A", t=201)])
+    monkeypatch.setattr(auto, "verify_candidate", lambda c, *a: (dict(
+        title="A", rough_start=c["t"], rough_end=c["t"] + 100, rough_start_hms=str(c["t"]),
+        rough_end_hms=str(c["t"] + 100), overlap=.9), True))
+
+    def child(cmd, **kw):
+        with monkeypatch.context() as patch:
+            patch.setattr(sys, "argv", cmd[1:])
+            return auto.subprocess.CompletedProcess(cmd, sc.main(), "", "")
+    monkeypatch.setattr(auto.subprocess, "run", child)
+    assert auto.main() == 0
+    report = json.loads((tmp_path / "reports/auto" / (date + ".json")).read_bytes())
+    assert [s["output"] for s in report["songs"]] == [s["mp4"] for s in run.rows()]
+    first, second = run.rows()
+    monkeypatch.setattr(sc, "detect_songs", lambda *a, **kw: pytest.fail("lost snapshot"))
+    assert run("--only", "2", "--force") == 0
+    assert run.rows()[0] == first
+    assert Path(second["mp4"]).read_text() == "3"
+    (tmp_path / "20260101-live.srt").write_text("changed")
+    assert run("--only", "2", "--force") != 0
+    assert Path(second["mp4"]).read_text() == "3"
+
+
+def test_empty_qc(tmp_path):
+    mf = tmp_path / "mf.json"
+    delivery.atomic_json(mf, {"songs": [{"mp4": None}]})
+    assert sc.QC.main(["--date", "2026-01-01", "--manifest", str(mf)]) != 0
+
+
+def test_ledger_preserved_if_corrupt(run):
+    assert run() == 0
+    run.mf.write_bytes(b"broken")
+    assert run("--force") != 0
+    assert run.mf.read_bytes() == b"broken"
+    assert len(run.calls) == 2
+
+
+def test_two_sessions(run, tmp_path, monkeypatch):
+    date = "2026-01-01"
+    folder = tmp_path / date
+    folder.mkdir()
+    for name in ["早场", "晚场"]:
+        (folder / ("20260101-" + name + ".mp4")).touch()
+        (tmp_path / ("20260101-" + name + ".srt")).touch()
+    seen = []
+
+    def detect(cfg, dt, srt, path, **kw):
+        seen.append((Path(srt).stem, path))
+        return {"songs": run.songs[:1]}
+    monkeypatch.setattr(sc, "detect_songs", detect)
+    monkeypatch.setattr(sys, "argv", ["cut", "--date", date, "--no-kdocs", "--workdir", str(tmp_path)])
+    assert sc.main() == 0
+    assert len(set(path for _, path in seen)) == 2
+    assert [Path(e["source"]).stem for e in run.rows()] == [name for name, _ in seen]
+    assert len({e["mp4"] for e in run.rows()}) == 2
+    assert len({e["performance_id"] for e in run.rows()}) == 2
+
+
+def test_repeated_candidate_review():
+    a = dict(title="A", rough_start=20, rough_end=200, overlap=.5, needs_review=True)
+    b = dict(a, overlap=.8, needs_review=False)
+    c = dict(b, rough_start=220, rough_end=400)
+    first, second = auto.dedupe([a, b, c])
+    assert first["needs_review"] and not second["needs_review"]
+
+
+def test_concurrent_real_tasks(run, tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["cut", "--date", "2026-01-01", "--workdir", str(tmp_path),
+                                     "--no-kdocs", "--src", str(tmp_path / "live.mp4"), "--force"])
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(lambda _: sc.main(), range(2))) == [0, 0]
+    assert len(set(run.calls)) == 4
+    assert len(run.rows()) == 2

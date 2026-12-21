@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import tempfile
 import time
@@ -52,7 +53,7 @@ def exclusive(path):
 
 
 def identity(date, src, start):
-    key = [date, Path(src).stem.casefold(), round(float(start), 3)]
+    key = [date, re.sub("_compressed$", "", Path(src).stem.casefold()), round(float(start), 3)]
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24]
 
 
@@ -60,12 +61,16 @@ def assign(songs, date, src, old, sanitize):
     reserved = {sanitize(s["title"]).casefold(): s for s in old}
     seen = set()
     for s in songs:
-        pid = identity(date, src, s["start"])
+        pid = identity(date, src, s.get("identity_start", s["start"]))
+        if s.get("performance_id", pid) != pid:
+            raise ValueError("演唱 ID 与场次或原始坐标不匹配")
         if pid in seen:
             raise ValueError("重复演唱坐标 " + pid)
         seen.add(pid)
         prev = next((e for e in old if e.get("performance_id") == pid), None)
         title = s["title_guess"]
+        if prev and prev.get("title_guess", title) != title:
+            raise ValueError("相同演唱坐标对应不同歌名，需复核：" + title)
         disp = prev["title"] if prev else title
         n = 1
         while not prev and sanitize(disp).casefold() in reserved:
@@ -81,8 +86,8 @@ def assign(songs, date, src, old, sanitize):
 
 
 def delivered(e):
-    return bool(e and e.get("specs_ok") and (e.get("qc") or {}).get("passed")
-                and not e.get("gate_blocked") and e.get("mp4")
+    return bool(e and e.get("specs_ok") is True and (e.get("qc") or {}).get("passed") is True
+                and not e.get("needs_review") and not e.get("gate_blocked") and e.get("mp4")
                 and Path(e["mp4"]).is_file() and Path(e["mp4"]).stat().st_size > 0)
 
 

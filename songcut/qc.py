@@ -577,7 +577,7 @@ def check_video(ffmpeg, mp4, nframes, windows=12, win=10, seed=20260930, deep=Fa
         try:
             p = subprocess.run([CFG.ffprobe(), "-v", "error", "-select_streams", "v:0",
                                 "-show_entries", "frame=pkt_duration_time,pkt_pts_time",
-                                "-of", "csv=p=0", mp4], capture_output=True, text=True, timeout=300)
+                                "-of", "csv=p=0", mp4], capture_output=True, text=True, timeout=300, check=True)
             rows = [ln.split(",") for ln in p.stdout.splitlines() if ln.strip()]
             vals = np.array([float(r[0]) for r in rows if r and r[0] not in ("N/A", "")],
                             dtype=np.float64)
@@ -593,7 +593,7 @@ def check_video(ffmpeg, mp4, nframes, windows=12, win=10, seed=20260930, deep=Fa
                 out.append(Finding("V06", "画面", "帧节奏均匀", WARN, True,
                                    "ffprobe 未返回帧时间戳（字段为空），无法判定", {}, ""))
         except Exception as e:                  # pragma: no cover
-            out.append(Finding("V06", "画面", "帧节奏均匀", WARN, True,
+            out.append(Finding("V06", "画面", "帧节奏均匀", BLOCK, False,
                                "帧节奏检查失败：%s" % str(e)[:80], {}, ""))
     return out, got
 
@@ -941,7 +941,7 @@ def run_qc(mp4, *, entry=None, lrc_text=None, ref_lrc_text=None, ffmpeg=None,
     if _od:
         try:
             _od = float(_od)
-            _act = float(ctx["duration"])
+            _act = float(ctx["duration"]) - head_pad - float(entry.get("cover_sec") or 0) - float(entry.get("tail_sec") or 0)
             _dev = _act / _od if _od > 0 else 0.0
             # 下限由 0.85 收到 0.93：实测 −10% 的成片（掐掉 19.67s 前奏）竟擦边放行，
             # 而「短了」几乎总是切点问题（前奏被掐），比「长了」更需要拦截。
@@ -1091,6 +1091,7 @@ def main(argv=None):
         ap.error("需指定 --mp4 或 --date")
 
     targets = []
+    bad = 0
     manifest = {}
     if args.date:
         mdir = os.path.join(args.workdir, "cuts", args.date)
@@ -1102,6 +1103,8 @@ def main(argv=None):
         for e in manifest.get("songs", []):
             if e.get("mp4") and os.path.exists(e["mp4"]):
                 targets.append((e["mp4"], e))
+            else:
+                bad += 1
     else:
         entry = {}
         if args.manifest and os.path.exists(args.manifest):
@@ -1112,7 +1115,9 @@ def main(argv=None):
     lrc_text = io.open(args.lrc, encoding="utf-8").read() if args.lrc else None
     ref_text = io.open(args.ref_lrc, encoding="utf-8").read() if args.ref_lrc else None
 
-    reps, bad = [], 0
+    if not targets:
+        return 2
+    reps = []
     for mp4, entry in targets:
         try:
             rep = run_qc(mp4, entry=entry, lrc_text=lrc_text, ref_lrc_text=ref_text,

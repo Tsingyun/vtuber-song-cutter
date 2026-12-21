@@ -12,7 +12,6 @@
 用法：
   python -m songcut.asr_auto --input 录播.mp4 --out 输出.srt [--chunk 30] [--max-sec 600]
 """
-import io
 import os
 import re
 import subprocess
@@ -100,10 +99,13 @@ def transcribe_to_srt(video, out_srt, chunk=30.0, lang="zh", max_sec=None,
         n_chunks = int(np.ceil(len(x) / float(step)))
         for i in range(n_chunks):
             seg = x[i * step:(i + 1) * step]
+            key = ["SenseVoiceSmall", lang, chunk, i, hashlib.sha256(seg).hexdigest()]
             if len(seg) < sr:          # 尾部不足 1s 丢弃
+                chunks.checkpoint(cache_dir, key, lambda: "", index=i)
                 break
             # 近静音块：实测开场待机段 rms≈0.01 / peak≈0.04，模型只会吐「。」
             if float(np.abs(seg).max()) < 0.05 or float(np.sqrt((seg * seg).mean())) < 0.01:
+                chunks.checkpoint(cache_dir, key, lambda: "", index=i)
                 skipped += 1
                 continue
             def recognize():
@@ -115,8 +117,7 @@ def transcribe_to_srt(video, out_srt, chunk=30.0, lang="zh", max_sec=None,
                 return (r[0]["text"] or "").strip()
 
             try:
-                key = ["SenseVoiceSmall", lang, chunk, i, hashlib.sha256(seg).hexdigest()]
-                text = chunks.checkpoint(cache_dir, key, recognize)
+                text = chunks.checkpoint(cache_dir, key, recognize, index=i)
             except Exception as exc:
                 failed.append((i, str(exc)))
                 continue
@@ -149,7 +150,7 @@ def transcribe_to_srt(video, out_srt, chunk=30.0, lang="zh", max_sec=None,
     with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(os.path.abspath(out_srt)),
                                      delete=False, encoding="utf-8") as f:
         for i, (s, e, t) in enumerate(cues, 1):
-            # ♪ 前缀只留在内存 cues 里供 auto_cut 判定用，不写进 SRT 正文
+            # 保留音乐标记供 auto_cut 区分 BGM。
             f.write("%d\n%s --> %s\n%s\n\n"
                     % (i, _srt_time(s), _srt_time(e), t))
     os.replace(f.name, out_srt)

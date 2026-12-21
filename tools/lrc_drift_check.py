@@ -35,6 +35,7 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -89,10 +90,14 @@ def slice_windows(media, hop, win, total, key=None):
     wins, t, i = [], 0.0, 0
     while t + win <= total:
         w = os.path.join(d, "s%04d.mp3" % i)
-        if not os.path.exists(w):
-            subprocess.check_call([ff, "-y", "-v", "error", "-ss", "%.2f" % t, "-t", "%.2f" % win,
-                             "-i", media, "-ar", "16000", "-ac", "1", w],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not os.path.isfile(w) or not os.path.getsize(w):
+            with tempfile.TemporaryDirectory(dir=d) as temp:
+                candidate = os.path.join(temp, "slice.mp3")
+                subprocess.check_call(
+                    [ff, "-y", "-v", "error", "-ss", "%.2f" % t, "-t", "%.2f" % win,
+                     "-i", media, "-ar", "16000", "-ac", "1", candidate],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+                os.replace(candidate, w)
         wins.append((round(t, 2), w))
         t += hop
         i += 1
@@ -249,7 +254,7 @@ def main():
     for (li, ta, tt, d, txt), r in zip(pts, resid):
         if a.verbose or abs(r) > 0.8 or abs(d) > 0.8:
             print("%3d %7.2f %7.2f %+6.2f %+6.2f  %s" % (li, ta, tt, d, r, txt[:20]))
-    print("\n中位偏差 %+.2fs（轴比人声晚为正）  漂移 %+.4f s/s（半首 %+.2fs）"
+    print("\n中位偏差 %+.2fs（人声比轴晚为正）  漂移 %+.4f s/s（半首 %+.2fs）"
           % (med, slope, slope * total / 2))
     print("残差 P90 %.2fs  最大 %+.2fs" % (p90, worst))
 

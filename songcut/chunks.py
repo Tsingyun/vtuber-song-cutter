@@ -10,10 +10,11 @@ def digest(data):
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
-def checkpoint(folder, key, compute, force=False):
+def checkpoint(folder, key, compute, force=False, index=None):
     if not folder:
         return compute()
-    path = Path(folder) / (digest(key) + ".json")
+    prefix = "%05d-" % index if index is not None else ""
+    path = Path(folder) / (prefix + digest(key) + ".json")
     if not force:
         try:
             record = json.loads(path.read_bytes())

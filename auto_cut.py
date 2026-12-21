@@ -29,7 +29,7 @@ import os
 import re
 import subprocess
 import tempfile
-from songcut import delivery, chunks
+from songcut import delivery, chunks, memo
 import sys
 import time
 
@@ -240,11 +240,13 @@ def llm_windows(cfg, entries, block=BLOCK_SEC, overlap=BLOCK_OVERLAP, max_blocks
 
             try:
                 windows = chunks.checkpoint(folder, [cfg["summarize"], SYS_LYRIC, prompt,
-                                                      t, end, total], recognize)
+                                                      t, end, total], recognize, index=n)
                 singing |= bool(windows)
                 out.extend(tuple(w) for w in windows)
             except Exception as exc:
                 failed.append((n, str(exc)[:120]))
+        elif folder:
+            chunks.checkpoint(folder, ["empty", srt_path, t, end], lambda: [], index=n)
         t = end - overlap if end < total else total
     if failed:
         raise RuntimeError("识别未完成，下次仅重试失败块 %s" % failed)
@@ -676,8 +678,11 @@ def dedupe(items):
             inter = max(0.0, min(b1, b2) - max(a1, a2))
             if inter > 0.6 * min(b1 - a1, b2 - a2):
                 drop = True
-                if (it.get("overlap") or 0) > (jt.get("overlap") or 0):
-                    keep[keep.index(jt)] = it
+                winner = max((it, jt), key=lambda e: e.get("overlap") or 0)
+                if any(e.get("needs_review") or e.get("gate4_speech") == "WARN" for e in (it, jt)):
+                    winner["needs_review"] = True
+                    winner["notes"] = list(dict.fromkeys(jt.get("notes", []) + it.get("notes", [])))
+                keep[keep.index(jt)] = winner
                 break
         if not drop:
             keep.append(it)
@@ -719,6 +724,12 @@ def main():
     ap.add_argument("--qc-strict", action="store_true", help="自检不通过则整体失败")
     args = ap.parse_args()
 
+    os.makedirs(args.workdir, exist_ok=True)
+    with delivery.exclusive(os.path.join(args.workdir, ".auto.lock")):
+        return _run(args)
+
+
+def _run(args):
     date = args.date or yesterday()
     t_begin = time.time()
     workdir = os.path.abspath(args.workdir)
@@ -743,15 +754,16 @@ def main():
 
     # ── 1. 找录播 ──────────────────────────────────────────────
     try:
-        sources = SC.find_video(date, all_sessions=True)
+        sources = [os.path.abspath(src) for src in SC.find_video(date, all_sessions=True)]
     except FileNotFoundError as e:
         SC.log("未找到录播：%s" % e)
+        rep["status"] = "incomplete"
         rep["errors"].append("未找到录播：" + str(e))
         p = write_report(rep_dir, date, rep)
         print(json.dumps(rep, ensure_ascii=False, indent=1))
         print("报告 → %s" % p)
         return 2
-    upstream = [] if args.asr else find_upstream_srt(date)
+    upstream = [] if args.asr else [os.path.abspath(s) for s in find_upstream_srt(date)]
     pairs = SC.pair_sessions(sources, upstream)
     rep["sessions"] = []
     rep["recording"]["found"] = True
@@ -764,6 +776,7 @@ def main():
             _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, part)
         except Exception as exc:
             part["errors"].append(str(exc))
+        part.setdefault("status", "incomplete")
         rep["sessions"].append(part)
         for key in ("songs", "outputs", "errors", "rejected"):
             rep[key].extend(part[key])
@@ -817,6 +830,8 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
             entries = [e for e in entries if e[0] <= _vdur]
             SC.log("⚠ 转写跨度 %.0fs > 录播 %.0fs（本支录播只是该场前半段）→ 截断 %d→%d 句"
                    % (entries[-1][1] if entries else 0, _vdur, _n0, len(entries)))
+        if not entries:
+            raise ValueError("本场无有效转写")
         tag = SC.session_tag(srt_path)
         SC.log("--- 场次 %s：%d 句转写 ---" % (tag, len(entries)))
         # 唱歌环节关键词扫描（第 49 条）：与 LLM 完全独立的文本通道，成本 ≈ 0
@@ -963,6 +978,7 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
                 % (kw_all[0]["start_hms"], len(kw_all)))
 
     # ── 7. 出片 ────────────────────────────────────────────────
+    rep["songs"] = verified_all + review
     if verified_all and not args.no_cut:
         seg_dir = os.path.join(workdir, "segments")
         os.makedirs(seg_dir, exist_ok=True)
@@ -971,7 +987,9 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
             by_tag.setdefault(it["tag"], []).append(it)
         for tag, items in by_tag.items():
             payload = {"srt": items[0]["srt"], "source": src,
-                "version": 1, "date": date, "songs": [{
+                "version": 2, "date": date, "srt_sha256": memo.content_key(items[0]["srt"]),
+                "songs": [{
+                    "performance_id": it["performance_id"], "identity_start": it["rough_start"],
                     "seq": i + 1, "title_guess": it["title"],
                     # fetch_title：实际演唱版本名（如「晚婚 (Live)」）—— 歌词/原曲时长/
                     # DTW 对齐按这版抓；title_guess 保持曲库裸歌名（文件名/统计口径）。
@@ -993,15 +1011,19 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
             with tempfile.TemporaryDirectory(dir=seg_dir) as tmp:
                 task = os.path.join(tmp, "request.json")
                 delivery.atomic_json(task, payload)
+                # Keep the exact approved input for later --only remakes, separate from manual segments.
+                if not args.limit:
+                    snapshot = os.path.join(seg_dir, "auto", date, SC.session_tag(src) + ".json")
+                    delivery.atomic_json(snapshot, payload)
                 cmd.extend(["--src", src, "--request-file", task])
                 p = subprocess.run(cmd, capture_output=True, text=True, cwd=workdir,
-                                   encoding="utf-8", errors="replace")
+                                   encoding="utf-8", errors="replace", env=dict(os.environ, PYTHONUTF8="1"))
             for ln in (p.stdout or "")[-2000:].splitlines():
                 if ("规格" in ln or "自检" in ln or "✗" in ln or "完成" in ln or "跳过" in ln):
                     SC.log("    | " + ln.strip())
             if p.returncode != 0:
                 rep["errors"].append("song_cutter 退出码 %d：%s"
-                                     % (p.returncode, (p.stdout or "")[-500:]))
+                                     % (p.returncode, ((p.stdout or "") + (p.stderr or ""))[-500:]))
         mf_path = os.path.join(workdir, "cuts", date, "manifest.json")
         if not rep["errors"] and os.path.exists(mf_path):
             mf = json.load(io.open(mf_path, encoding="utf-8"))
@@ -1031,6 +1053,8 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
     rep["songs"] = verified_all + [it for it in review if it not in verified_all]
     complete = bool(verified_all and not review and not rep["errors"] and not args.no_cut
                     and all(it.get("output") for it in verified_all))
+    if verified_all and not args.no_cut and not rep["errors"] and not all(it.get("output") for it in verified_all):
+        rep["errors"].append("未找到全部演唱对应的合格成片")
     rep["status"] = "completed" if complete else "incomplete"
 
 

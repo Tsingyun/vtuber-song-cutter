@@ -250,7 +250,7 @@ def _estimate_rot(Y, X, sr=LC_SR, span=30.0):
 
 
 def analyze(title, artist, ffmpeg, src, onset_abs, cut_start, rough_end, lrc_text,
-            workdir, ref_info=None, log=print):
+            workdir, ref_info=None, log=print, tmp_dir=None):
     """全曲分析：原曲下载 → DTW 速度比 → 锚点校正 → 伴奏真实结束点。
 
     返回 dict(ok, slope, head, song_len, song_end_abs, onset_abs(校正后),
@@ -274,7 +274,7 @@ def analyze(title, artist, ffmpeg, src, onset_abs, cut_start, rough_end, lrc_tex
 
         # X：直接从录播切（避开成品 MP3 的补静音/淡出污染对齐）
         import onset_v2 as OV
-        wav = os.path.join(workdir, "_tmp", "tl_sync_x.wav")
+        wav = os.path.join(tmp_dir or os.path.join(workdir, "_tmp"), "tl_sync_x.wav")
         os.makedirs(os.path.dirname(wav), exist_ok=True)
         X = OV.extract_mono(ffmpeg, src, cut_start,
                             min(rough_end - cut_start, song_len + 12.0), wav)
