@@ -36,7 +36,7 @@ import random
 import re
 import shutil
 import tempfile
-from songcut import delivery
+from songcut import delivery, chunks
 import subprocess
 import sys
 import time
@@ -581,13 +581,12 @@ def _parse_song_item(sng, idx=0):
     except Exception:
         log("  丢弃无法解析时间的条目 #%d" % (idx + 1))
         return None
-    if en <= st:
+    reversed_time = en <= st
+    if reversed_time:
         st, en = en, st
-    dur = en - st
-    if dur < MIN_SEC or dur > MAX_SEC:
-        log("  丢弃时长异常（%.0fs）：%s" % (dur, sng.get("title_guess", "?")))
-        return None
     return {
+        "needs_review": bool(sng.get("needs_review") or reversed_time
+                             or not MIN_SEC <= en - st <= MAX_SEC),
         "title_guess": str(sng.get("title_guess") or "未知").strip() or "未知",
         "start": st, "end": en,
         "lang": str(sng.get("lang") or "zh"),
@@ -615,6 +614,7 @@ def _merge_song_items(items):
         if hit is None:
             out.append(dict(it))
             continue
+        hit["needs_review"] = bool(hit.get("needs_review") or it.get("needs_review"))
         hit["start"] = min(hit["start"], it["start"])
         hit["end"] = max(hit["end"], it["end"])
         hit["confidence"] = max(hit.get("confidence", 0), it.get("confidence", 0))
@@ -629,7 +629,7 @@ def _merge_song_items(items):
 
 
 def _detect_chunked(cfg, entries, lib, expected_titles, out_json, chunk_sec,
-                    delay=5.0, ctx=DETECT_CHUNK_CTX):
+                    delay=5.0, ctx=DETECT_CHUNK_CTX, force=False):
     """分块识别：长转写整篇灌入时备用通道召回率断崖（RULES §148）。
 
     块内时间戳仍是全场绝对时间，模型无需偏移；越界片段按块窗口丢弃。
@@ -643,7 +643,7 @@ def _detect_chunked(cfg, entries, lib, expected_titles, out_json, chunk_sec,
     items, failed = [], []
     for i, (lo, hi) in enumerate(bounds, 1):
         sub = [(s, e, x) for s, e, x in entries if lo - ctx <= s < hi]
-        if len(sub) < 10:
+        if not sub:
             continue
         seg_txt = "\n".join("[%s] %s" % (sec_to_hms(s), x.replace("\n", " "))
                              for s, e, x in sub)
@@ -655,39 +655,41 @@ def _detect_chunked(cfg, entries, lib, expected_titles, out_json, chunk_sec,
         prompt = _build_detect_prompt(seg_txt, lib, expected_titles, note)
         log("  分块 %d/%d：%s ~ %s（%d 句）…"
             % (i, len(bounds), sec_to_hms(lo), sec_to_hms(hi), len(sub)))
-        try:
+        def recognize():
             raw = call_llm(cfg["summarize"], SYSTEM_PROMPT, prompt)
-        except Exception as e:  # noqa
-            log("  ⚠ 分块 %d 识别失败：%s（跳过，该段需人工复核）" % (i, e))
-            failed.append((i, sec_to_hms(lo), sec_to_hms(hi), str(e)[:120]))
-            continue
-        io.open("%s.raw%02d.txt" % (out_json, i), "w", encoding="utf-8", newline="").write(raw)
+            data = json.loads(re.sub(r"```(?:json)?", "", raw).strip(), strict=False)
+            songs = data if isinstance(data, list) else data["songs"]
+            if not isinstance(songs, list):
+                raise ValueError("无有效歌单")
+            found = []
+            for k, song in enumerate(songs):
+                it = _parse_song_item(song, k)
+                if not it or not lo - 5 <= it["start"] < hi + 5:
+                    raise ValueError("分块坐标越界或无效")
+                found.append(it)
+            if i < len(bounds) and delay > 0:
+                time.sleep(delay)
+            return found
+
         try:
-            data = extract_json(raw)
-        except ValueError:
-            log("  ⚠ 分块 %d 回复无法解析，原始回复留存：%s.raw%02d.txt" % (i, out_json, i))
-            failed.append((i, sec_to_hms(lo), sec_to_hms(hi), "JSON 解析失败"))
-            continue
-        n0 = len(items)
-        for k, sng in enumerate(data.get("songs") or []):
-            it = _parse_song_item(sng, k)
-            if not it:
-                continue
-            if not (lo - 5 <= it["start"] < hi + 5):
-                log("  忽略越界片段（%.0fs 不在本块）：%s" % (it["start"], it["title_guess"]))
-                continue
-            items.append(it)
-        log("      → 本块 %d 首（累计 %d）" % (len(items) - n0, len(items)))
-        if i < len(bounds):
-            time.sleep(delay)
+            items.extend(chunks.checkpoint(str(out_json) + ".chunks",
+                                          [cfg["summarize"], SYSTEM_PROMPT, prompt, lo, hi],
+                                          recognize, force))
+        except Exception as exc:
+            failed.append((i, sec_to_hms(lo), sec_to_hms(hi), str(exc)[:120]))
     return _merge_song_items(items), failed
 
 
 def detect_songs(cfg, date, srt_path, out_json, force=False, expected_titles=None):
-    if os.path.exists(out_json) and not force:
+    from songcut.memo import content_key
+    fingerprint = content_key(srt_path)
+    pending = str(out_json) + ".pending"
+    if os.path.exists(out_json) and not force and not os.path.exists(pending):
         data = json.load(io.open(out_json, encoding="utf-8"))
         log("识别缓存已存在：%s（%d 首，--redetect 可重跑）" % (out_json, len(data.get("songs", []))))
-        return data
+        if (data.get("complete", True) and data.get("srt_sha256", fingerprint) == fingerprint
+                and not data.get("failed_chunks") and data.get("srt", srt_path) == srt_path):
+            return data
 
     entries = parse_srt(srt_path)
     lines = []
@@ -712,12 +714,14 @@ def detect_songs(cfg, date, srt_path, out_json, force=False, expected_titles=Non
             delay = float(sum_cfg.get("inter_chunk_delay_sec") or 5)
         except Exception:  # noqa
             delay = 5.0
+        delivery.atomic_json(pending, {"complete": False})
         items, failed = _detect_chunked(cfg, entries, lib, expected_titles,
-                                        out_json, chunk_min * 60, delay=delay)
+                                        out_json, chunk_min * 60, delay=delay, force=force)
         cleaned = list(items)
         if failed:
             log("  ⚠ 有 %d 段没识别成功、内容未被覆盖，需人工复核：%s"
                 % (len(failed), "；".join("%s~%s(%s)" % (a, b, c) for _i, a, b, c in failed)))
+            raise RuntimeError("分块识别未完成，下次仅重试失败块")
         log("  分块合并后：%d 首" % len(cleaned))
     else:
         log("调用 LLM 识别…")
@@ -746,8 +750,11 @@ def detect_songs(cfg, date, srt_path, out_json, force=False, expected_titles=Non
         sng["start"], sng["end"] = max(0, s), e
         sng["start_hms"], sng["end_hms"] = sec_to_hms(sng["start"]), sec_to_hms(sng["end"])
 
-    result = {"version": 1, "date": date, "srt": srt_path, "songs": cleaned}
+    result = {"version": 2, "complete": True, "srt_sha256": fingerprint,
+              "date": date, "srt": srt_path, "songs": cleaned}
     delivery.atomic_json(out_json, result)
+    if os.path.exists(pending):
+        os.remove(pending)
     log("识别完成：%d 首 → %s" % (len(cleaned), out_json))
     return result
 
@@ -1217,7 +1224,7 @@ def _render_player_video_live(workdir, job, ffmpeg=None):
         pass
     if not os.path.exists(_LIVE_RENDER):
         raise RuntimeError("找不到 live 渲染器：%s" % _LIVE_RENDER)
-    env = dict(os.environ)
+    env = dict(os.environ, FFPROBE_BIN=CFG.ffprobe())
     if ffmpeg:
         env["FFMPEG_BIN"] = ffmpeg
     py = sys.executable or "python"
@@ -1407,34 +1414,13 @@ def _pre_render_gate(dur, lrc, linfo, tl_src, cov, date, disp, audit=None,
             warn.append(msg + "本次按 --allow-no-lrc 放行")
         else:
             fail.append(msg + "或用 --allow-no-lrc 明确放行")
-    # G3 原曲时长：缺失不许猜（静默填错值会把成片切短，且零报错）
+    # 时长偏差只说明需要核定现场版本，不能据此推断尾部必为闲聊。
     _od = linfo.get("netease_duration_ms")
-    if not _od:
-        fail.append("G3 原曲官方时长缺失：严禁猜测（2026-10-08 曾因静默填 LRCLIB 的错值 "
-                    "把《反方向的钟》切掉一半）。请联网核实后写入 segments 的 "
-                    "orig_duration_s，或确认歌词站恢复后重跑")
-    else:
-        _od_s = _od / 1000.0
-        _dev = dur / _od_s
-        if _dev > 1.0 + DUR_TRUST_MAX:
-            fail.append("G3 成片 %.1fs 比原曲 %.1fs 长 %.0f%%（>%.0f%%）：真唱跨度不可能 "
-                        "超出这么多，疑 orig 取到错版本或混入了歌后闲聊。核定 "
-                        "seg.cut_end_abs" % (dur, _od_s, (_dev - 1) * 100,
-                                             DUR_TRUST_MAX * 100))
-        elif _dev > 1.05:
-            # G3b（2026-12-10 新增）：+5% 以上一律拦。实测所有正常片都在 −3%~+1%
-            # （前奏多留、她提前收、尾奏自然衰减），**多出 5% 只可能是把歌后闲聊
-            # 切了进来**。12/10《忽然之间》第一版出点定在 7466.6，多切 15.9s 的
-            # 「唱完你这…谢 kcoe 的温柔天许」，而成片 Still 是 216.3/201 = +7.6%。
-            # ⚠ 这条比音频电平可靠：那段闲聊恰好落在一个换气间隙里，出点处只有 −84dB，
-            # 任何「出点是否安静」的探针都会放过它。
-            fail.append("G3b 成片 %.1fs / 原曲 %.1fs = %+.0f%%（> +5%%）：出点多半多切了"
-                        "歌后说话/伴奏尾巴。核定 seg.cut_end_abs（找出 −180dB 数字静音起点）"
-                        "后 --force 重渲" % (dur, _od_s, (_dev - 1) * 100))
-        elif _dev > DUR_UPPER or _dev < DUR_LOWER:
-            warn.append("G3 时长偏差 %+.0f%%（合理区间 %+.0f%%~%+.0f%%）：短了查前奏是否被掐，"
-                        "长了查是否混入歌后闲聊" % ((_dev - 1) * 100,
-                                                 (DUR_LOWER - 1) * 100, (DUR_UPPER - 1) * 100))
+    if not _od or _od <= 0:
+        fail.append("G3 待人工复核：缺少可靠原曲时长")
+    elif not DUR_LOWER <= dur / (_od / 1000) <= 1.05:
+        fail.append("G3 待人工复核：现场 %.1fs / 参考 %.1fs，请核对首尾、清唱及加唱段"
+                    % (dur, _od / 1000))
     # G4 歌词残缺：outro/重复副歌掉了（保留为警告，由人工决定是否放行）
     if lrc and cov is not None and cov < 0.80:
         warn.append("G4 歌词完整性 %.0f%% < 80%%：末行 %.1fs / 片段 %.1fs，疑漏 outro 或"
@@ -1534,11 +1520,11 @@ def _tail_silence_probe(ffmpeg, src, cs, ce, window=4.0, log=print):
            "-i", src, "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
     try:
         raw = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             timeout=90).stdout
+                             timeout=90, check=True).stdout
     except Exception as e:                                   # noqa: BLE001
-        return True, "出点体检：跳过（解码失败 %s）" % repr(e)[:60]
+        return False, "出点体检：待复核（解码失败 %s）" % repr(e)[:60]
     if not raw:
-        return True, "出点体检：跳过（无音频）"
+        return False, "出点体检：待复核（无音频）"
     a = array.array("h")
     a.frombytes(raw[:len(raw) // 2 * 2])
     sr, n = 8000, 800                                       # 100ms 一帧
@@ -1551,7 +1537,7 @@ def _tail_silence_probe(ffmpeg, src, cs, ce, window=4.0, log=print):
         fr.append((t0 + i / float(sr), -180.0 if rms <= 1e-9 else 20.0 * math.log10(rms)))
     after = [(t, d) for (t, d) in fr if t >= ce]
     if not after:
-        return True, "出点体检：跳过（窗口不足）"
+        return False, "出点体检：待复核（窗口不足）"
     # 判据（2026-12-10 二次修订）：**出点本身必须落在静音谷里**，
     # 而不是「出点之后不许有声音」—— 她唱完 1 秒后本来就开口说话（成全：7924.5 起
     # -26dB 的闲聊），拿「之后 4s 有没有声音」去判会把好片判废。
@@ -2012,6 +1998,8 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
                 log("  切入点 v3: 未采纳（%s）→ 沿用启发式 %.2f"
                     % ((_e3.get("reason") or "检测失败")[:120], cs))
 
+    if _e3_ver != "compare" and _e3 and _e3.get("need_review") and _ex_s is None:
+        raise PreRenderGateError("切入点需人工复核：" + str(_e3.get("reason")))
     # 2.5 原曲分析（默认执行）：全曲 DTW 速度比 + 局部互相关校正锚点。
     #     产出 ①精确伴奏结束点（尾部切点 = 乐句结束 + 余韵）②歌词时间轴。
     #     ⚠ 用 fetch_name + 抓取到的演唱版歌手下载原曲 —— 她唱的是哪版就对齐哪版；
@@ -2027,6 +2015,9 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         if _ex_e is not None:
             log("  尾部切点: 人工核定 %.2f（原曲结束点 %.2f 不采用）" % (ce, new_ce))
         elif not _audio_src and cs + MIN_SEC <= new_ce < ce - 0.5:
+            _first, _last = lyric_time_span(srt_entries or [], src_lrc, cs, ce + 5)
+            if _last and _last > new_ce + 1.5:
+                raise PreRenderGateError("参考结束点会截断现场演唱，需复核加唱段")
             log("  尾部切点: %.2f → %.2f（伴奏结束 + %.1fs 余韵）" % (
                 ce, new_ce, timeline_sync.TAIL_KEEP))
             ce = new_ce
@@ -2146,9 +2137,9 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         # （cuts/<成片名>.lrc），那它每跑一次都会被 head_pad 再平移一遍 ——
         # 跑 4 次就整体晚 4s，而 QC 的 L09 只会把偏差报出来、不会拦（人工轴自证）。
         # 权威轴必须放 segments/ov_<歌名>.lrc，那里从来不被写。
-        _snap_abs = os.path.abspath(os.path.splitext(out_mp4)[0] + ".lrc")
-        if os.path.abspath(_ov_path) == _snap_abs:
-            raise SystemExit(
+        _snap_abs = os.path.join(workdir, "cuts", date, base + ".lrc")
+        if os.path.normcase(os.path.abspath(_ov_path)) == os.path.normcase(_snap_abs):
+            raise ValueError(
                 "--lrc-override 指向的正是本片的歌词快照：%s\n"
                 "  快照每次出片都会被 head_pad 再平移一遍，越跑越晚（实测 4 次累计晚 4s）。\n"
                 "  请把权威轴放 segments/ov_<歌名>.lrc（口径：cut 相对时间、不含补静音）再指那里。"
@@ -2331,11 +2322,8 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
                     else:
                         log("      偏差 %+.2fs @%.1fs「%s」" % (_f[1], _f[0], _f[2]))
             _audit = {"slide": _sv, "rate": _sv.get("hit_rate")}
-        except Exception as _e:
-            log("  ⚠ 时间轴验收失败（%s），跳过" % _e)
-            _audit = {}
-        except Exception as _e:
-            log("  ⚠ 时间轴体检失败（%s），跳过" % _e)
+        except Exception as exc:
+            raise PreRenderGateError("歌词验收异常：" + str(exc)) from exc
 
     # ── 3.9 渲染前闸门（快速失败）──────────────────────────────────────────
     # 4K60 单首渲染约 14 分钟。以下任一条件成立时，成片**必然**是废片或错片，
@@ -2345,6 +2333,13 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         dur=dur, lrc=lrc, linfo=linfo, tl_src=tl_src,
         cov=linfo.get("lyrics_coverage"), date=date, disp=disp, audit=_audit,
         src_lrc=src_lrc)
+    duration_flags = [msg for msg in _gate_fail if msg.startswith("G3 ")]
+    if duration_flags:
+        if not (seg.get("duration_reviewed") is True and _ex_s is not None
+                and _ex_e is not None and linfo.get("netease_duration_ms")):
+            raise PreRenderGateError("；".join(duration_flags))
+        _gate_warn.extend(duration_flags)
+        _gate_fail = [msg for msg in _gate_fail if msg not in duration_flags]
     # G7 出点体检（2026-12-10）：解码 cut 后 4s 判「是否踩在静音区」，渲前就能定死
     try:
         _tok, _tmsg = _tail_silence_probe(ffmpeg, src, cs, ce, log=log)
@@ -2352,7 +2347,7 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         if not _tok:
             _gate_fail.append(_tmsg)
     except Exception as _e:                                  # noqa: BLE001
-        log("  ⚠ 出点体检异常（%s），跳过" % repr(_e)[:80])
+        raise PreRenderGateError("出点体检异常：" + str(_e)) from _e
     if _gate_fail and not GATE_IGNORE:
         raise PreRenderGateError(
             "%s：渲染前闸门未通过 ——\n      %s\n    "
@@ -2898,7 +2893,7 @@ def _run(args):
                     "skipped": _skipped,
                     **ref_extra,
                 }
-                entry.update(specs=specs, specs_ok=ok)
+                entry.update(specs=specs, specs_ok=ok, duration_reviewed=bool(seg.get("duration_reviewed")))
                 # ── 成片自检（判定化）：只解码成片，不重渲。失败项带帧号/时间码/行号 + 修复建议 ──
                 if QC and not getattr(args, "no_qc", False):
                     try:
@@ -2956,6 +2951,10 @@ def _run(args):
             except Exception as exc:
                 qc_fail += 1
                 log("  ✗ %s：%s" % (disp, exc))
+                if isinstance(exc, PreRenderGateError) and not NO_RENDER:
+                    delivery.atomic_json(os.path.join(args.workdir, "reports", "review", pid + ".json"),
+                                         dict(performance_id=pid, source=src, title=disp,
+                                              needs_review=True, reason=str(exc), segment=seg))
             finally:
                 if tmp and not NO_RENDER and not any(x.endswith(".render.mp4") for x in os.listdir(tmp)):
                     shutil.rmtree(tmp, ignore_errors=True)

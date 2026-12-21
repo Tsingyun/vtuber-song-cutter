@@ -29,7 +29,7 @@ import os
 import re
 import subprocess
 import tempfile
-from songcut import delivery
+from songcut import delivery, chunks
 import sys
 import time
 
@@ -67,7 +67,7 @@ SPAN_RATIO_MIN = 0.40       # 可定位歌词跨度/原曲 时长下限：低于
 NEAR_CUE_SEC = 60.0
 BLOCK_SEC = 2700.0          # LLM 分块长度（45 分钟）
 BLOCK_OVERLAP = 180.0
-MAX_BLOCKS = 10
+MAX_BLOCKS = None
 MENTION_MAX = 8             # 曲库歌名在整场被提及次数上限（超过视为常用词，不作为候选）
 # ==== 兜底扫描范围（2026-10-08，为修 10-07《反方向的钟》整首漏切）====
 # 旧设计：library_fallback 只在「常规候选一个都没通过」时触发。10-07 常规候选
@@ -198,74 +198,57 @@ def parse_block_json(raw):
 
 def llm_windows(cfg, entries, block=BLOCK_SEC, overlap=BLOCK_OVERLAP, max_blocks=MAX_BLOCKS,
                 srt_path=None, workdir=None):
-    """分块问 LLM：有没有唱歌段落？有则原样摘出歌词行。返回 [(start, end, [lines])]。
-
-    结果按「SRT 指纹 + 分块参数 + 模型」缓存（2026-10-09）：
-    这是每场**唯一的常驻 Token 开销**（整场约 7 万字转写切 10 块喂进去，≈44k token），
-    而同一份 SRT 在调试/重渲/补片时会被反复处理 —— 不改判据、只复用结果，
-    第二次起直接读盘。SRT 一变（mtime/size）指纹就变，自动失效。
-    """
+    """Use absolute SRT coordinates. Retry failed blocks without re-billing successful ones."""
     if not entries:
-        return []
-    cache_f = None
-    if srt_path and workdir:
-        try:
-            st = os.stat(srt_path)
-            sm = (cfg.get("summarize") or {})
-            model = str(sm.get("model") or sm.get("provider") or "")
-            fp = "%s|%d|%d|%s|%d|%d|%d" % (os.path.basename(srt_path), int(st.st_mtime),
-                                           st.st_size, re.sub(r"[^\w]", "", model)[:24],
-                                           int(block), int(overlap), max_blocks)
-            d = os.path.join(workdir, "_cache", "llmwin")
-            os.makedirs(d, exist_ok=True)
-            cache_f = os.path.join(d, "%s.json" % re.sub(r"[^\w.-]", "_", fp)[:120])
-            if os.path.exists(cache_f):
-                try:
-                    c = json.load(io.open(cache_f, encoding="utf-8"))
-                    SC.log("LLM 分块：复用缓存（%s，%d 个窗口，saved ~%d 次调用）"
-                           % (os.path.basename(cache_f), len(c.get("windows") or []),
-                              c.get("calls", len(c.get("windows") or []))))
-                    return [tuple(w) for w in (c.get("windows") or [])], bool(c.get("singing"))
-                except Exception:
-                    pass
-        except Exception:
-            cache_f = None
-    total = max(e for _s, e, _t in entries)
-    out, t, n, singing_any = [], 0.0, 0, False
-    while t < total and n < max_blocks:
-        t1 = min(t + block, total)
-        sub = [(a, b, x) for (a, b, x) in entries if a >= t and a < t1]
+        return [], False
+    if not 0 <= overlap < block:
+        raise ValueError("分块参数非法")
+    folder = os.path.join(workdir, "_cache", "llmwin") if workdir else None
+    total = max(e for _, e, _ in entries)
+    out, t, n, singing, failed = [], 0.0, 0, False, []
+    while t < total:
+        if max_blocks and n >= max_blocks:
+            raise RuntimeError("超过分块上限，识别未完成")
+        end = min(t + block, total)
+        sub = [(a, x) for a, _, x in entries if t <= a < end]
         n += 1
-        if len(sub) >= 10:
-            body = "\n".join("[%s] %s" % (SC.sec_to_hms(a), x.replace("\n", " "))
-                             for a, _b, x in sub)
-            try:
-                raw = SC.call_llm(cfg["summarize"], SYS_LYRIC, USER_LYRIC % body)
+        if sub:
+            body = "\n".join("[%s] %s" % (SC.sec_to_hms(a), x.replace("\n", " ")) for a, x in sub)
+            prompt = USER_LYRIC % body
+
+            def recognize():
+                raw = SC.call_llm(cfg["summarize"], SYS_LYRIC, prompt)
                 data = parse_block_json(raw)
-            except Exception as e:
-                SC.log("    块 %d LLM 失败：%s" % (n, str(e)[:120]))
-                data = None
-            for sg in ((data or {}).get("segments") or []):
-                try:
-                    st = SC.hms_to_sec(SC._clean_time_field(sg.get("start", "")))
-                    en = SC.hms_to_sec(SC._clean_time_field(sg.get("end", "")))
-                except Exception:
-                    continue
-                if en <= st or (en - st) > SC.MAX_SEC:
-                    continue
-                lines = [str(x) for x in (sg.get("lines") or []) if str(x).strip()]
-                out.append((st + t, en + t, lines))
-            if (data or {}).get("singing"):
-                singing_any = True
-        t = t1 - overlap if t1 < total else total
-    if cache_f:
-        try:
-            io.open(cache_f, "w", encoding="utf-8", newline="").write(json.dumps(
-                {"windows": out, "singing": singing_any, "calls": n,
-                 "at": time.strftime("%Y-%m-%d %H:%M:%S")}, ensure_ascii=False))
-        except Exception:
-            pass
-    return out, singing_any
+                if not data or not isinstance(data.get("singing"), bool):
+                    raise ValueError("分块回复无效")
+                segments = data.get("segments", [])
+                if not isinstance(segments, list) or bool(segments) != data["singing"]:
+                    raise ValueError("演唱标志与窗口数量冲突")
+                windows = []
+                for sg in segments:
+                    st = SC.hms_to_sec(SC._clean_time_field(sg["start"]))
+                    en = SC.hms_to_sec(SC._clean_time_field(sg["end"]))
+                    if sg.get("timebase", data.get("timebase", "absolute")) == "local":
+                        st, en = st + t, en + t
+                    if not (t - 1 <= st < end and st < en <= total + 1):
+                        raise ValueError("分块坐标越界")
+                    lines = [str(x) for x in sg["lines"] if str(x).strip()]
+                    if not lines:
+                        raise ValueError("缺少歌词样本")
+                    windows.append((st, en, lines))
+                return windows
+
+            try:
+                windows = chunks.checkpoint(folder, [cfg["summarize"], SYS_LYRIC, prompt,
+                                                      t, end, total], recognize)
+                singing |= bool(windows)
+                out.extend(tuple(w) for w in windows)
+            except Exception as exc:
+                failed.append((n, str(exc)[:120]))
+        t = end - overlap if end < total else total
+    if failed:
+        raise RuntimeError("识别未完成，下次仅重试失败块 %s" % failed)
+    return out, singing
 
 
 def mention_candidates(entries, lib_names):
@@ -655,41 +638,29 @@ def verify_candidate(cand, entries, workdir):
                  "rough_start": round(rough_start, 2), "rough_end": round(rough_end, 2),
                  "rough_start_hms": hms(rough_start), "rough_end_hms": hms(rough_end)})
 
-    # ==== 时长可信度闸门（2026-10-08，为修「原曲时长错误导致切短」）====
-    # 实测：网易云限流时 orig 来自 LRCLIB，对《反方向的钟》返回 **131.3s**
-    #   （真实 4:18=258s）。于是 rough_end = 3756.5+131.3 = 3887.8，
-    #   而开唱在 3782.9 → **成片只剩 105s，一半歌被切掉**，且全程无任何报错。
-    #
-    # 判据：实测演唱跨度 span_s 超过「官方时长 × (1 + DUR_TRUST_MAX)」→ 该时长
-    #   不可能是官方时长。真唱跨度必然 ≤ 官方时长 + 少量加唱，DUR_TRUST_MAX=0.35
-    #   已留足余量（现场加唱副歌通常 +10~20%）。标定见 tests：
-    #   《反方向的钟》198.3s vs 131.3s → 1.51✗ 拒绝（比值 1.51 > 1.35）
-    #   《爱情讯息》219.7/280.7=0.78 ✓  《泡泡》217.3/214.0=1.02 ✓  全部正常放行。
-    if orig and loc["span_s"] > orig * (1.0 + DUR_TRUST_MAX):
-        item["notes"].append(
-            "实测演唱 %.0fs 明显长于查到的原曲时长 %.0fs（来源 %s，比值 %.2f > %.2f）——"
-            "该时长不可能是官方时长（真唱跨度应接近官方时长），已拒绝自动出片，"
-            "须人工核定切点后用 segments 的 cut_start_abs/cut_end_abs 重跑"
-            % (loc["span_s"], orig, src_dur, loc["span_s"] / max(1.0, orig),
-               1.0 + DUR_TRUST_MAX))
-        item["duration_suspect"] = True
-        return item, False
-    if orig:
-        ratio = loc["span_s"] / orig
-        item["duration_ratio"] = round(ratio, 3)
-        if ratio > DUR_UPPER:
-            item["notes"].append("演唱区 %.0fs 长于原曲 %.0fs（%.0f%%）→ 已按原曲时长定出点，"
-                                 "尾部的加唱/闲聊不计入" % (loc["span_s"], orig, (ratio - 1) * 100))
-        elif ratio < DUR_LOWER:
-            # 闸门 3：比例过低不再自动出片（以前只告警 → 纯 BGM 假歌蒙混过关）
-            item["notes"].append(
-                "可辨认演唱区 %.0fs / 原曲 %.0fs = %.0f%% < %d%%：判为未真正演唱，"
-                "不自动出片（可能是只放 BGM 或仅哼唱）"
-                % (loc["span_s"], orig, ratio * 100, int(DUR_LOWER * 100)))
-            return item, False
-        elif ratio < SPAN_RATIO_MIN:
-            item["notes"].append("演唱跨度 %.0f%% 偏低，仅作备注" % (ratio * 100))
+    assess_duration(item, loc, orig, bool(ms))
     return item, True
+
+
+def assess_duration(item, loc, orig, official):
+    """Keep uncertain performances in the report with their observed extent."""
+    span = loc["span_s"]
+    ratio = span / orig if orig and orig > 0 else None
+    item["duration_ratio"] = round(ratio, 3) if ratio is not None else None
+    reasons = []
+    if not official or not ratio:
+        reasons.append("缺少可靠的原曲时长")
+    elif ratio > 1 + DUR_TRUST_MAX:
+        reasons.append("演唱明显长于参考版本，请核对版本与加唱段")
+    elif not DUR_LOWER <= ratio <= DUR_UPPER:
+        reasons.append("演唱跨度偏离参考版本，请核对清唱、改编或重复副歌")
+    if loc["end"] > item["rough_end"] + 1.5:
+        reasons.append("原曲出点会截断已定位的演唱")
+    if reasons:
+        item.update(needs_review=True, duration_suspect=True)
+        item["notes"].extend(reasons)
+        item["rough_end"] = max(item["rough_end"], loc["end"] + 2)
+        item["rough_end_hms"] = hms(item["rough_end"])
 
 
 def dedupe(items):
@@ -929,8 +900,6 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
                 it["needs_review"] = True
             verified_all.append(it)
 
-    if args.limit:
-        verified_all = verified_all[:args.limit]
 
     # 闸门 4b WARN → needs_review：不出片，但**必须留在报告里**（2026-10-14 修）。
     #   旧实现直接从 verified_all 里静默滤掉，只写 singing.note（且仅当**全部**都是
@@ -943,24 +912,25 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
             "title": it["title"],
             "window": "%s~%s" % (it.get("rough_start_hms"), it.get("rough_end_hms")),
             "overlap": it.get("overlap"),
-            "why": ("闸门 4b：非歌词语音占比 %s（接近 BGM 阈值）→ 标为待人工确认，本次不出片"
-                    % it.get("gate4_speech")),
+            "why": "；".join(it.get("notes") or []) or "待人工确认",
         } for it in review]
         for it in review:
-            SC.log("  ⚠ %s 核验通过但被闸门 4b 标为待人工确认，本次不出片（%s~%s，重合率 %.2f）"
+            SC.log("  ⚠ %s 待人工确认，本次不出片（%s~%s，重合率 %.2f）"
                    % (it["title"], it.get("rough_start_hms"), it.get("rough_end_hms"),
                       it.get("overlap") or 0))
 
     auto_list = [it for it in verified_all if not it.get("needs_review")]
-    verified_all = auto_list
+    verified_all = auto_list[:args.limit] if args.limit else auto_list
     if review and not verified_all:
-        rep["singing"]["note"] = ("%d 首核验通过但「非歌词语音占比」接近 BGM 阈值，"
+        rep["singing"]["note"] = ("%d 首候选，"
                                   "已全部标为待人工确认，本次不出片" % len(review))
 
     rep["singing"]["method"] = ("LLM 分块找演唱窗口（只摘唱词不猜歌名）→ 网易云歌词检索定歌名 "
                                 "→ 歌词回整场转写定位区间 → 重合率/原曲时长核验")
     if verified_all:
         rep["singing"]["detected"] = True
+    elif review:
+        rep["singing"]["detected"] = "待复核"
     elif llm_singing or rep["rejected"]:
         rep["singing"]["detected"] = "疑似"
         rep["singing"]["note"] = "检测到演唱/候选但未能匹配到可核验的歌名，未出片，建议人工复核"
@@ -1008,6 +978,7 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
                     "fetch_title": it.get("sung_version") or it["title"],
                     "artist": it.get("orig_artist"),        # 原唱歌手（画面标注）
                     "cover_path": it.get("orig_cover_path"),  # 原唱封面（画面标注）
+                    "orig_duration_s": it.get("orig_duration_s"),
                     "start": it["rough_start"], "end": it["rough_end"], "lang": "zh",
                     "confidence": 0.9, "start_hms": it["rough_start_hms"],
                     "end_hms": it["rough_end_hms"], "title_source": "lyric-search",
@@ -1058,7 +1029,7 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
     # 报告里的 songs 除了本次出片/出镜的条目，还要带上被 needs_review 闸门拦下的
     # 条目（标 needs_review 字段），否则它们在三处都查不到、会被读成「本场没唱」。
     rep["songs"] = verified_all + [it for it in review if it not in verified_all]
-    complete = bool(verified_all and not rep["errors"] and not args.no_cut
+    complete = bool(verified_all and not review and not rep["errors"] and not args.no_cut
                     and all(it.get("output") for it in verified_all))
     rep["status"] = "completed" if complete else "incomplete"
 

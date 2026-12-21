@@ -29,6 +29,8 @@ import re
 import subprocess
 import sys
 import threading
+import tempfile
+from contextlib import suppress
 import time
 
 import moderngl
@@ -1401,17 +1403,24 @@ class LiveRenderer:
         return "%02d:%02d" % (s // 60, s % 60)
 
     # ------------------------------------------------------------------
+    PIPE_TIMEOUT = 90.0
+
     def _open_pipes(self):
         ff = os.environ.get("FFMPEG_BIN") or "ffmpeg"
         if not os.path.exists(ff):
             ff = "ffmpeg"
         self.ff = ff
+        self.body_frames = round(self.duration * self.fps)
+        self.pad_frames = round(self.head_pad * self.fps)
+        self.expected = self.body_frames - self.pad_frames
+        if self.expected < 1 or self.pad_frames < 0:
+            raise ValueError("非法解码帧数")
         dur = self.duration + 2.0
         self.dec = subprocess.Popen(
-            [ff, "-v", "error", "-ss", "%.3f" % self.cut_start, "-t", "%.3f" % dur,
+            [ff, "-xerror", "-v", "error", "-ss", "%.3f" % self.cut_start, "-t", "%.3f" % dur,
              "-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", self.src,
              "-vf", "scale_cuda=1920:1080,fps=%d,hwdownload,format=nv12" % self.fps,
-             "-pix_fmt", "nv12", "-f", "rawvideo", "-"],
+             "-frames:v", str(self.expected), "-pix_fmt", "nv12", "-f", "rawvideo", "-"],
             stdout=subprocess.PIPE)
         log("[live] 解码：NVDEC 1920x1080@%d（片段 %.1fs）" % (self.fps, dur))
         self.enc = subprocess.Popen(
@@ -1443,32 +1452,114 @@ class LiveRenderer:
         # 写管道是同步阻塞的（64KB 内核缓冲，一帧 33MB 要写 540 次），串起来就是 15ms/帧；
         # 开一条写线程与渲染重叠后，整帧开销降到 max(11, 7.8) ≈ 11ms（66 → 90 fps）。
         # 三缓冲：渲染写一块、编码读一块、手里备一块，谁都不等谁。
-        self._bufs = [bytearray(self._frame_bytes()) for _ in range(int(os.environ.get("LIVE_BUFS") or 3))]
+        self._bufs = [bytearray(self._frame_bytes()) for _ in range(max(1, int(os.environ.get("LIVE_BUFS") or 3)))]
         self._free = queue.Queue()
         for b in self._bufs:
             self._free.put(b)
         self._work = queue.Queue(maxsize=2)
-        self._enc_err = None
+        self._decoded = queue.Queue(maxsize=3)
+        self._reader = threading.Thread(target=self._reader_loop, daemon=True)
+        self._reader.start()
         self._writer = threading.Thread(target=self._writer_loop, daemon=True)
         self._writer.start()
 
     def _frame_bytes(self):
         return self.W * self.H * 4
 
-    def _writer_loop(self):
-        while True:
-            buf = self._work.get()
-            if buf is None:
-                return
+    def _exchange(self, q, *send):
+        deadline = time.monotonic() + self.PIPE_TIMEOUT
+        while not self._stop.is_set():
+            if self._error:
+                raise RuntimeError("FFmpeg 管道故障") from self._error
+            for proc in (self.dec, self.enc):
+                if proc.poll() not in (None, 0):
+                    raise RuntimeError("FFmpeg 异常退出 rc=%s" % proc.returncode)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("FFmpeg 管道超时")
             try:
-                self.enc.stdin.write(buf)
-            except (BrokenPipeError, ValueError, OSError) as e:
-                self._enc_err = e
-                self._free.put(buf)
-                return
-            self._free.put(buf)
+                if send:
+                    return q.put(send[0], timeout=min(.2, left))
+                return q.get(timeout=min(.2, left))
+            except (queue.Full, queue.Empty):
+                continue
+        raise RuntimeError("管道已停止")
 
-    # ------------------------------------------------------------------
+    def _reader_loop(self):
+        try:
+            for _ in range(self.expected):
+                y = self.dec.stdout.read(self.fsize)
+                c = self.dec.stdout.read(self.csize)
+                if len(y) != self.fsize or len(c) != self.csize:
+                    raise EOFError("解码提前结束或帧不完整")
+                self._exchange(self._decoded, (y, c))
+                self.decoded += 1
+        except Exception as exc:
+            self._error = exc
+
+    def _writer_loop(self):
+        try:
+            while True:
+                buf = self._exchange(self._work)
+                if buf is None:
+                    return
+                view = memoryview(buf)
+                while view:
+                    n = self.enc.stdin.write(view)
+                    if not n:
+                        raise BrokenPipeError("编码器停止接收数据")
+                    view = view[n:]
+                self.written += 1
+                self._free.put(buf)
+        except Exception as exc:
+            self._error = exc
+
+    def _finish(self, frames):
+        self._exchange(self._work, None)
+        for worker in (self._reader, self._writer):
+            worker.join(self.PIPE_TIMEOUT)
+            if worker.is_alive():
+                raise TimeoutError("FFmpeg 线程未退出")
+        if self._error:
+            raise RuntimeError("管道读写失败") from self._error
+        self.enc.stdin.close()
+        for name, proc in (("解码", self.dec), ("编码", self.enc)):
+            rc = proc.wait(timeout=self.PIPE_TIMEOUT)
+            if rc:
+                raise RuntimeError("%s异常退出 rc=%d" % (name, rc))
+        if self.decoded != self.expected or self.written != frames:
+            raise RuntimeError("解码或编码帧数不符")
+        probe = os.environ.get("FFPROBE_BIN") or "ffprobe"
+        count = subprocess.check_output(
+            [probe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=nb_frames", "-of", "csv=p=0", self.out], timeout=self.PIPE_TIMEOUT)
+        if int(count.strip()) != frames:
+            raise RuntimeError("成片实际帧数与预期不符")
+
+    def _cleanup(self):
+        self._stop.set()
+        procs = [p for p in (getattr(self, "dec", None), getattr(self, "enc", None)) if p]
+        for proc in procs:
+            with suppress(OSError):
+                if proc.poll() is None:
+                    proc.kill()
+        for proc in procs:
+            with suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=5)
+        for name, pipe in (("_reader", "stdout"), ("_writer", "stdin")):
+            worker = getattr(self, name, None)
+            if worker and worker.ident is not None:
+                worker.join(timeout=5)
+                if worker.is_alive():
+                    continue  # never close a buffered stream locked by a stuck reader
+            for proc in procs:
+                stream = getattr(proc, pipe, None)
+                if stream:
+                    with suppress(OSError):
+                        stream.close()
+        if getattr(self, "ctx", None):
+            self.ctx.release()
+
     def _track_xy(self, t):
         """面部锚点（源视频 1920 坐标）。线性插值 + 目标位置平滑。"""
         if not self.track:
@@ -1667,32 +1758,13 @@ class LiveRenderer:
         # 源时刻 = 音频时刻 − head_pad。**head_pad 期间不许拉解码帧**：那几帧若被读走，
         # 画面就会比音频提前 head_pad 秒，整片音画一起偏（歌词轴是对的，画面早了）。
         # 正确做法是把切点第一帧冻结在屏幕上，等进正片再开始拉。
-        pad = self.head_pad > 1e-6 and (t - self.head_pad) < -1e-6
-        if (not pad) or not getattr(self, "_last_ok", False):
-            y = self.dec.stdout.read(self.fsize)
-            c = self.dec.stdout.read(self.csize)
-            if len(y) == self.fsize and len(c) == self.csize:
-                self.tex_y.write(y)
-                self.tex_uv.write(c)
-                self._last_ok = True
-            elif not getattr(self, "_last_ok", False):
-                # 源第一帧就取不到（切点越界）：给黑帧，不崩
-                self.tex_y.write(bytes(self.fsize))
-                self.tex_uv.write(bytes(self.csize))
-            # 否则：源已到尾，复用上一帧纹理（尾帧定格比黑屏可接受得多）
-
-        # 歌词/滚动走的是「cut 相对」时间轴（0 = 切点），而 t 是「正片画面」时间轴
-        # （0 = 封面结束）。mp3 头部补过 head_pad 静音，切点内容实际出现在 t=head_pad 处，
-        # 所以查轴前必须减掉它。上面两处（源解码、面部轨迹）都减了，只有歌词没减 ——
-        # 结果是整轴歌词比人声早 head_pad 秒（§180 实测 0.935s：第二行换行落在 22.52，
-        # 而正确位置是 3.0+0.935+19.52=23.46）。
-        tl = t - self.head_pad
-        # ⚠ 2026-12-13 事故：歌词轴（lrc）已经是**正片时间**（出片侧 _shift_lrc 加过
-        # head_pad，QC 侧同样是 rows.t + cover 的绝对口径）。这里再传 tl（又减一次
-        # head_pad）→ 歌词整轴晚 head_pad 秒：12/13 三首分别晚 1.635 / 1.000 / 1.928s，
-        # 用户听感「全慢 1 秒以上」。而 QC 的 L09 拿成片音频（含 head_pad）比同一份轴，
-        # 两边同偏 → 恒报 0，完美自证。歌词一律用 t；tl 只留给源解码/轨迹。
-        # 双重 head_pad 平移（已修）
+        # 只在头部补静音和黑尾期间保持纹理。首帧只消费一次。
+        body = i - self.cover_frames
+        if body == 0 or self.pad_frames < body < self.body_frames:
+            y, c = self._exchange(self._decoded)
+            self.tex_y.write(y)
+            self.tex_uv.write(c)
+        # 歌词轴已含 head_pad，源视频轨迹单独补偿。
         idx = self._update_motion(t)
         ctx = self.ctx
         self.fbo.use()
@@ -1767,12 +1839,10 @@ class LiveRenderer:
 
     def _emit(self):
         """回读到空闲缓冲 → 交给写线程（不阻塞渲染）。"""
-        buf = self._free.get()
-        if self._enc_err is not None:
-            raise RuntimeError("编码管道已断开：%r" % (self._enc_err,))
+        buf = self._exchange(self._free)
         self.fbo.use()
         self.fbo.read_into(buf, components=4, dtype="f1")
-        self._work.put(buf)
+        self._exchange(self._work, buf)
 
     def _draw_cover(self, i):
         t = i * self.dt
@@ -2150,42 +2220,28 @@ class LiveRenderer:
         self._quad("vid", PANEL_X, 0, PANEL_W, SH)
 
     def run(self):
-        self.prepare()
-        # 尾帧 = 渐隐完成后的纯黑保持（tail_sec）。它只延长**画面**，音轨由混流侧
-        # apad 补等长静音 —— 音频一秒都不改（§178）。
-        self.tail_frames = int(round(self.tail_sec * self.fps))
-        frames = self.cover_frames + int(round(self.duration * self.fps)) + self.tail_frames
-        log("[live] 输出 %dx%d@%d，%d 帧（%.1fs = 封面 %.2fs + 正片 %.2fs + 黑场 %.2fs）→ %s"
-            % (self.W, self.H, self.fps, frames,
-               frames / float(self.fps), self.cover_sec, self.duration, self.tail_sec, self.out))
-        t0 = time.time()
-        el0 = time.time()
-        try:
-            for i in range(frames):
-                self.render_frame(i)
-                if i % self.fps == 0:
-                    el = time.time() - t0
-                    log("[live] %5d/%d  %.1f fps  %.0fs" % (i, frames, (i + 1) / max(el, 1e-6), el))
-        finally:
-            # 收尾顺序：先让写线程把队列里的帧吐完（否则最后一两帧会丢），再关管道。
-            self._work.put(None)
-            self._writer.join(timeout=30)
+        self._stop = threading.Event()
+        self._error = None
+        self.decoded = self.written = 0
+        target = self.out
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(target))) as tmp:
+            self.out = os.path.join(tmp, "video.mp4")
             try:
-                self.enc.stdin.close()
-            except Exception:
-                pass
-            # 解码端通常还剩一截没读（+2s 余量）：直接杀掉，避免 ffmpeg 刷
-            # "Broken pipe / Error muxing a packet" 的假告警盖住真错误。
-            try:
-                self.dec.kill()
-            except Exception:
-                pass
-            self.enc.wait()
-            self.dec.wait()
-        el = time.time() - t0
-        log("[live] 完成：%d 帧 / %.1fs = %.2f fps（%.1f ms/帧；写线程收尾 %.1fs）"
-            % (frames, el, frames / el, el / frames * 1000.0, time.time() - el0))
-        return el
+                self.prepare()
+                frames = self.cover_frames + self.body_frames + round(self.tail_sec * self.fps)
+                started = time.monotonic()
+                for i in range(frames):
+                    self.render_frame(i)
+                    if i % self.fps == 0:
+                        log("[live] %5d/%d" % (i, frames))
+                self._finish(frames)
+            finally:
+                self._cleanup()
+                self.out = target
+            os.replace(os.path.join(tmp, "video.mp4"), target)
+        elapsed = time.monotonic() - started
+        log("[live] 完成 %d 帧 / %.1fs" % (frames, elapsed))
+        return elapsed
 
 
 def _ease(x):

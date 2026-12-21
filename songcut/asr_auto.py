@@ -19,6 +19,9 @@ import subprocess
 import sys
 import time
 import wave
+import tempfile
+import hashlib
+from songcut import chunks
 
 import numpy as np
 
@@ -80,6 +83,10 @@ def transcribe_to_srt(video, out_srt, chunk=30.0, lang="zh", max_sec=None,
     t0 = time.time()
     tmp_dir = os.path.dirname(os.path.abspath(out_srt)) or "."
     os.makedirs(tmp_dir, exist_ok=True)
+    scratch = tempfile.TemporaryDirectory(dir=tmp_dir)
+    cache_dir = os.path.abspath(out_srt) + ".chunks"
+    tmp_dir = scratch.name
+    failed = []
     wav_all = os.path.join(tmp_dir, "_asr_full.wav")
     chunk_wav = os.path.join(tmp_dir, "_asr_chunk.wav")
     try:
@@ -99,13 +106,20 @@ def transcribe_to_srt(video, out_srt, chunk=30.0, lang="zh", max_sec=None,
             if float(np.abs(seg).max()) < 0.05 or float(np.sqrt((seg * seg).mean())) < 0.01:
                 skipped += 1
                 continue
-            _write_wav(chunk_wav, seg, sr)
-            try:
+            def recognize():
+                _write_wav(chunk_wav, seg, sr)
                 r = m.generate(input=chunk_wav, cache={}, language=lang, use_itn=True,
                                batch_size_s=30, merge_vad=False, merge_length_s=5)
-                text = (r[0].get("text") or "").strip() if r else ""
-            except Exception:
-                text = ""
+                if not r or "text" not in r[0]:
+                    raise ValueError("ASR 无返回")
+                return (r[0]["text"] or "").strip()
+
+            try:
+                key = ["SenseVoiceSmall", lang, chunk, i, hashlib.sha256(seg).hexdigest()]
+                text = chunks.checkpoint(cache_dir, key, recognize)
+            except Exception as exc:
+                failed.append((i, str(exc)))
+                continue
             if not text:
                 continue
             tags = TAG_RE.findall(text)
@@ -122,12 +136,9 @@ def transcribe_to_srt(video, out_srt, chunk=30.0, lang="zh", max_sec=None,
                 sys.stdout.write("  ASR %.0f/%.0fs（%d 句）\n" % ((i + 1) * chunk, total, len(cues)))
                 sys.stdout.flush()
     finally:
-        for p in (wav_all, chunk_wav):
-            if os.path.exists(p):
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
+        scratch.cleanup()
+    if failed or not cues:
+        raise RuntimeError("转写不完整或无有效字幕 %s" % failed)
 
     def _srt_time(t):
         h = int(t // 3600)
@@ -135,11 +146,13 @@ def transcribe_to_srt(video, out_srt, chunk=30.0, lang="zh", max_sec=None,
         ss = t % 60
         return "%02d:%02d:%02d,%03d" % (h, mm, int(ss), int(round((ss - int(ss)) * 1000)))
 
-    with io.open(out_srt, "w", encoding="utf-8") as f:
+    with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(os.path.abspath(out_srt)),
+                                     delete=False, encoding="utf-8") as f:
         for i, (s, e, t) in enumerate(cues, 1):
             # ♪ 前缀只留在内存 cues 里供 auto_cut 判定用，不写进 SRT 正文
             f.write("%d\n%s --> %s\n%s\n\n"
-                    % (i, _srt_time(s), _srt_time(e), t.lstrip(MUSIC_PREFIX)))
+                    % (i, _srt_time(s), _srt_time(e), t))
+    os.replace(f.name, out_srt)
     return {"srt": out_srt, "cues": len(cues),
             "chars": sum(len(t.lstrip(MUSIC_PREFIX)) for _a, _b, t in cues),
             "music_cues": sum(1 for _a, _b, t in cues if t.startswith(MUSIC_PREFIX)),
