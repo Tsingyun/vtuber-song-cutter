@@ -28,6 +28,8 @@ import json
 import os
 import re
 import subprocess
+import tempfile
+from songcut import delivery
 import sys
 import time
 
@@ -688,14 +690,8 @@ def verify_candidate(cand, entries, workdir):
 
 
 def dedupe(items):
-    """同名去重；不同名但区间重叠 >60% 时保留重合率更高的。"""
-    best = {}
-    for it in items:
-        k = lyric_locate.norm(it["title"])
-        cur = best.get(k)
-        if cur is None or (it.get("overlap") or 0) > (cur.get("overlap") or 0):
-            best[k] = it
-    out = list(best.values())
+    """按演唱区间去重，同名但不重叠的演唱独立保留。"""
+    out = list(items)
     out.sort(key=lambda x: x["rough_start"])
     keep = []
     for it in out:
@@ -751,7 +747,7 @@ def main():
 
     date = args.date or yesterday()
     t_begin = time.time()
-    workdir = args.workdir
+    workdir = os.path.abspath(args.workdir)
     rep_dir = os.path.join(workdir, "reports", "auto")
     os.makedirs(workdir, exist_ok=True)
     SC.open_log(workdir, date)
@@ -780,7 +776,7 @@ def main():
         p = write_report(rep_dir, date, rep)
         print(json.dumps(rep, ensure_ascii=False, indent=1))
         print("报告 → %s" % p)
-        return 0
+        return 2
     vinfo = probe_video(ffprobe, src)
     rep["recording"] = {"found": True, "path": src, **vinfo}
     SC.log("录播：%s（%.0fs / %dMB）" % (os.path.basename(src), vinfo["duration_s"], vinfo["size_mb"]))
@@ -897,6 +893,8 @@ def main():
 
         for it in dedupe(ok_items):
             it["tag"] = tag
+            it["srt"] = srt_path
+            it["performance_id"] = delivery.identity(date, src, it["rough_start"])
             # 闸门 4b 判为 WARN（非歌词语音接近 BGM 阈值）→ 只标疑似，不自动出片。
             # 与 10-02「泡泡」定调一致：宁可标疑似留人工确认，也不出一片错歌。
             if it.get("gate4_speech") == "WARN":
@@ -926,11 +924,10 @@ def main():
                       it.get("overlap") or 0))
 
     auto_list = [it for it in verified_all if not it.get("needs_review")]
-    if auto_list:
-        verified_all = auto_list
-    elif verified_all:
+    verified_all = auto_list
+    if review and not verified_all:
         rep["singing"]["note"] = ("%d 首核验通过但「非歌词语音占比」接近 BGM 阈值，"
-                                  "已全部标为待人工确认，本次不出片" % len(verified_all))
+                                  "已全部标为待人工确认，本次不出片" % len(review))
 
     rep["singing"]["method"] = ("LLM 分块找演唱窗口（只摘唱词不猜歌名）→ 网易云歌词检索定歌名 "
                                 "→ 歌词回整场转写定位区间 → 重合率/原曲时长核验")
@@ -975,8 +972,7 @@ def main():
         for it in verified_all:
             by_tag.setdefault(it["tag"], []).append(it)
         for tag, items in by_tag.items():
-            seg_json = os.path.join(seg_dir, "%s-%s.json" % (date.replace("-", ""), tag))
-            io.open(seg_json, "w", encoding="utf-8").write(json.dumps({
+            payload = {"srt": items[0]["srt"], "source": src,
                 "version": 1, "date": date, "songs": [{
                     "seq": i + 1, "title_guess": it["title"],
                     # fetch_title：实际演唱版本名（如「晚婚 (Live)」）—— 歌词/原曲时长/
@@ -989,14 +985,18 @@ def main():
                     "end_hms": it["rough_end_hms"], "title_source": "lyric-search",
                     "evidence": "全自动：歌词检索定名 + 转写回定位（重合率 %.2f，原曲 %ss）"
                                 % (it.get("overlap") or 0, it.get("orig_duration_s")),
-                } for i, it in enumerate(items)]}, ensure_ascii=False, indent=1))
+                } for i, it in enumerate(items)]}
             cmd = [sys.executable, os.path.join(_HERE, "song_cutter.py"),
                    "--date", date, "--workdir", workdir, "--no-kdocs"]
             if args.qc_strict:
                 cmd.append("--qc-strict")
             SC.log("调用出片：%s" % " ".join(cmd))
-            p = subprocess.run(cmd, capture_output=True, text=True, cwd=workdir,
-                               encoding="utf-8", errors="replace")
+            with tempfile.TemporaryDirectory(dir=seg_dir) as tmp:
+                task = os.path.join(tmp, "request.json")
+                delivery.atomic_json(task, payload)
+                cmd.extend(["--src", src, "--request-file", task])
+                p = subprocess.run(cmd, capture_output=True, text=True, cwd=workdir,
+                                   encoding="utf-8", errors="replace")
             for ln in (p.stdout or "")[-2000:].splitlines():
                 if ("规格" in ln or "自检" in ln or "✗" in ln or "完成" in ln or "跳过" in ln):
                     SC.log("    | " + ln.strip())
@@ -1004,10 +1004,14 @@ def main():
                 rep["errors"].append("song_cutter 退出码 %d：%s"
                                      % (p.returncode, (p.stdout or "")[-500:]))
         mf_path = os.path.join(workdir, "cuts", date, "manifest.json")
-        if os.path.exists(mf_path):
+        if not rep["errors"] and os.path.exists(mf_path):
             mf = json.load(io.open(mf_path, encoding="utf-8"))
             for e in mf.get("songs", []):
+                if (not delivery.delivered(e) or e.get("performance_id") not in
+                        {it["performance_id"] for it in verified_all}):
+                    continue
                 rep["outputs"].append({
+                    "performance_id": e["performance_id"],
                     "title": e.get("title"), "mp4": e.get("mp4"),
                     "duration_s": round((e.get("specs") or {}).get("duration") or 0, 2),
                     "cut_start": e.get("cut_start"), "cut_end": e.get("cut_end"),
@@ -1015,8 +1019,7 @@ def main():
                     "orig_duration_s": e.get("orig_duration_s")})
             for it in verified_all:
                 for o in rep["outputs"]:
-                    if o["title"] and lyric_locate.norm(o["title"]).startswith(
-                            lyric_locate.norm(it["title"])):
+                    if o["performance_id"] == it["performance_id"]:
                         it["output"] = o["mp4"]
                         it["duration_s"] = o["duration_s"]
                         it["qc_passed"] = (o.get("qc") or {}).get("passed")
@@ -1027,13 +1030,16 @@ def main():
     # 报告里的 songs 除了本次出片/出镜的条目，还要带上被 needs_review 闸门拦下的
     # 条目（标 needs_review 字段），否则它们在三处都查不到、会被读成「本场没唱」。
     rep["songs"] = verified_all + [it for it in review if it not in verified_all]
+    complete = bool(verified_all and not rep["errors"] and not args.no_cut
+                    and all(it.get("output") for it in verified_all))
+    rep["status"] = "completed" if complete else "incomplete"
     rep["elapsed_s"] = round(time.time() - t_begin, 1)
     p = write_report(rep_dir, date, rep)
     SC.log("=== 全自动歌切结束：唱歌环节=%s，核验通过 %d 首，出片 %d 个 ==="
            % (rep["singing"]["detected"], len(verified_all), len(rep["outputs"])))
     print(json.dumps(rep, ensure_ascii=False, indent=1))
     print("报告 → %s" % p)
-    return 0
+    return 0 if complete else 3
 
 
 if __name__ == "__main__":

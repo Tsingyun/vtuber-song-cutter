@@ -35,6 +35,8 @@ import os
 import random
 import re
 import shutil
+import tempfile
+from songcut import delivery
 import subprocess
 import sys
 import time
@@ -745,8 +747,7 @@ def detect_songs(cfg, date, srt_path, out_json, force=False, expected_titles=Non
         sng["start_hms"], sng["end_hms"] = sec_to_hms(sng["start"]), sec_to_hms(sng["end"])
 
     result = {"version": 1, "date": date, "srt": srt_path, "songs": cleaned}
-    io.open(out_json, "w", encoding="utf-8", newline="").write(
-        json.dumps(result, ensure_ascii=False, indent=2))
+    delivery.atomic_json(out_json, result)
     log("识别完成：%d 首 → %s" % (len(cleaned), out_json))
     return result
 
@@ -1180,7 +1181,7 @@ def _render_player_video_live(workdir, job, ffmpeg=None):
 
     不落中间帧：解码 NVDEC → moderngl 合成 → 回读 → NVENC，一帧都不上盘。
     """
-    job_f = os.path.join(workdir, "_render_job.json")
+    job_f = os.path.join(os.path.dirname(job["out"]), "_render_job.json")
     io.open(job_f, "w", encoding="utf-8", newline="").write(
         json.dumps(job, ensure_ascii=False))
     # 留一份可复用的静帧探针 job（RULES §206）：改过 renderer/live_render.py 的绘制层后，
@@ -1644,8 +1645,7 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     if _audio_src and not os.path.isabs(_audio_src):
         _audio_src = os.path.join(workdir, _audio_src)
     if _audio_src and not os.path.exists(_audio_src):
-        log("  ⚠ 外部音轨不存在：%s → 回退源视频切音轨" % _audio_src)
-        _audio_src = ""
+        raise FileNotFoundError(_audio_src)
     if _audio_src:
         log("  外部音轨: %s（跳过源切音轨）" % _audio_src)
 
@@ -2350,7 +2350,7 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
 
     # 4. 画面渲染（live 版式：主播画面 + 动态歌词）
     # ⚠ 中间产物不再落进 cuts/<date>/：与成片物理隔离，崩溃后一眼可辨、可整体清理
-    render_tmp = os.path.join(render_tmp_dir(workdir, date),
+    render_tmp = os.path.join(os.path.dirname(out_dir),
                               os.path.basename(out_mp4) + ".render.mp4")
     # 左下角档案标签（专辑 / 发行年）：segments 手写 > 网易云原曲专辑 > 不显示
     _album, _album_year = resolve_album(
@@ -2401,7 +2401,7 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     }
     # live 版式参数：源视频（画面层）、切点（源时间轴起点）、面部轨迹、译文。
     # job["lrc"] 是文件路径：这里先把时间轴落一份 .lrc 再传路径。
-    _live_lrc = os.path.join(render_tmp_dir(workdir, date), "_live_axis.lrc")
+    _live_lrc = os.path.join(os.path.dirname(out_dir), "_live_axis.lrc")
     io.open(_live_lrc, "w", encoding="utf-8", newline="").write(lrc or "")
     job["lrc"] = _live_lrc
     job["source"] = src
@@ -2421,7 +2421,7 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     # "No such file or directory"，80 分钟渲染白费）。副本在 _render_tmp 里，谁也动不到。
     mux_audio = out_mp3
     try:
-        _mux_copy = os.path.join(render_tmp_dir(workdir, date),
+        _mux_copy = os.path.join(os.path.dirname(out_dir),
                                  "_mux_audio" + os.path.splitext(out_mp3)[1])
         if os.path.exists(out_mp3):
             shutil.copy2(out_mp3, _mux_copy)
@@ -2583,7 +2583,7 @@ def main():
     ap.add_argument("--qc-strict", dest="qc_strict", action="store_true", default=True,
                     help="自检不通过则以退出码 3 结束（默认开启）")
     ap.add_argument("--no-qc-strict", dest="qc_strict", action="store_false",
-                    help="自检不通过也退出 0（仅在人工确认后使用，会写进 manifest 的 waivers）")
+                    help="兼容旧参数，自检失败仍不交付")
     ap.add_argument("--qc-deep", action="store_true",
                     help="自检启用深度项（V06 全片帧节奏扫描，约 +60s/首）")
     ap.add_argument("--lrc-override", default="",
@@ -2606,7 +2606,20 @@ def main():
     ap.add_argument("--scheme", type=int, default=None,
                     help="手动指定标题装饰方案 0~4（流光渐变/描边镂空/霓虹柔光/色块高亮/双色错位），"
                          "缺省则由歌曲意境自动匹配")
+    ap.add_argument("--request-file", help="自动歌切生成的单场任务")
     args = ap.parse_args()
+
+    args.workdir = os.path.abspath(args.workdir)
+    os.makedirs(args.workdir, exist_ok=True)
+    if args.dry_run:
+        with tempfile.TemporaryDirectory() as tmp:
+            args.preview = tmp
+            return _run(args)
+    with delivery.exclusive(os.path.join(args.workdir, ".delivery.lock")):
+        return _run(args)
+
+
+def _run(args):
 
     global OUT_RES, OUT_BITRATE, PERF_NO, LRC_OVERRIDE
     global GATE_IGNORE, GATE_ALLOW_NO_LRC, NO_RENDER
@@ -2620,9 +2633,9 @@ def main():
 
     # ---- 前置检查：配置缺失时给出可照做的提示，而不是在深处抛底层异常 ----
     need = []
-    if not SRT_DIR:
+    if not SRT_DIR and not args.request_file:
         need.append(("srt_dir", "上游转写 SRT 所在目录"))
-    if not REC_ROOT:
+    if not REC_ROOT and not args.src:
         need.append(("recording_root", "录播归档根目录（其下按日期建子目录）"))
     if need:
         print("配置不完整，无法开始：")
@@ -2635,7 +2648,14 @@ def main():
         return 2
 
     os.makedirs(args.workdir, exist_ok=True)
-    open_log(args.workdir, args.date)
+    if not (args.dry_run or NO_RENDER):
+        open_log(args.workdir, args.date)
+    request = None
+    if args.request_file:
+        with open(args.request_file, encoding="utf8") as f:
+            request = json.load(f)
+        if request["date"] != args.date or request["source"] != args.src:
+            raise ValueError("自动任务场次不匹配")
     log("=== 歌切任务开始：%s ===" % args.date)
 
     # 0. 在线歌单表（第3表）—— 权威歌名数据源
@@ -2643,7 +2663,7 @@ def main():
         kdocs = None
         log("已指定 --no-kdocs：不读在线歌单表，歌名完全由转写识别 + 歌词联网核验判定")
     else:
-        kdocs = fetch_kdocs_songs(args.workdir, force=args.refresh_kdocs)
+        kdocs = fetch_kdocs_songs(getattr(args, "preview", args.workdir), force=args.refresh_kdocs)
     expected_titles = kdocs_titles_for(kdocs, args.date) if kdocs else []
     if expected_titles:
         log("统计表当日歌单（%d 首）：%s" % (len(expected_titles), "、".join(expected_titles)))
@@ -2663,6 +2683,8 @@ def main():
     if SRT_DIR and os.path.isdir(SRT_DIR):
         srts = [os.path.join(SRT_DIR, f) for f in os.listdir(SRT_DIR)
                 if f.startswith(ymd) and f.lower().endswith(".srt")]
+    if request:
+        srts = [request["srt"]]
     if not srts:
         raise SystemExit(
             "找不到当天转写：%s\n"
@@ -2674,30 +2696,38 @@ def main():
     log("找到 SRT %d 份：%s" % (len(srts), "；".join(os.path.basename(s) for s in srts)))
 
     seg_dir = os.path.join(args.workdir, "segments")
-    os.makedirs(seg_dir, exist_ok=True)
+    if not args.dry_run:
+        os.makedirs(seg_dir, exist_ok=True)
     out_dir = os.path.join(args.workdir, "cuts", args.date)
-    os.makedirs(out_dir, exist_ok=True)
+    if not args.dry_run:
+        os.makedirs(out_dir, exist_ok=True)
 
     src = find_video(args.date, args.src)
     vinfo = ffprobe_json(ffprobe, src)
     vdur = float(vinfo["format"]["duration"])
-    srts = match_srts_to_video(srts, src)
+    if not request:
+        srts = match_srts_to_video(srts, src)
     v = next(s for s in vinfo["streams"] if s["codec_type"] == "video")
     log("视频源：%s（%sx%s @%s，时长 %.0fs）" % (
         os.path.basename(src), v["width"], v["height"], v.get("avg_frame_rate"), vdur))
 
-    qc_fail = 0          # 自检未通过计数（--qc-strict 时决定退出码）
+    qc_fail = completed = 0
+    mf = os.path.join(out_dir, "manifest.json")
+    old = []
+    if os.path.exists(mf):
+        with open(mf, encoding="utf8") as f:
+            previous = json.load(f)
+        old = previous["songs"]
+        for row in old:
+            row.setdefault("source", previous.get("source", src))
     manifest = {"date": args.date, "source": src,
                 # 放行记录：谁在什么时候关掉了哪道闸门。空 = 本次没有任何豁免。
                 "waivers": ([{"kind": "ignore-gate", "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                               "why": "--ignore-gate 指定，渲染前闸门降级为警告"}]
-                            if GATE_IGNORE else []) +
-                           ([{"kind": "no-qc-strict", "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                              "why": "自检不通过也放行（人工确认）"}]
-                            if not getattr(args, "qc_strict", True) else []),
+                            if GATE_IGNORE else []),
                 "source_specs":
                 {"width": v["width"], "height": v["height"], "fps": v.get("avg_frame_rate"),
-                 "duration": round(vdur, 2)}, "songs": []}
+                 "duration": round(vdur, 2)}, "songs": old}
 
     for si, srt_path in enumerate(srts, 1):
         tag = os.path.splitext(os.path.basename(srt_path))[0][:14]
@@ -2709,13 +2739,17 @@ def main():
             tag += "-%s点" % _m.group(1)
         seg_json = os.path.join(seg_dir, "%s-%s.json" % (ymd, tag))
         log("--- 第 %d/%d 场：%s ---" % (si, len(srts), os.path.basename(srt_path)))
-        data = detect_songs(cfg, args.date, srt_path, seg_json, force=args.redetect,
+        if args.dry_run:
+            preview = os.path.join(args.preview, os.path.basename(seg_json))
+            if os.path.isfile(seg_json):
+                shutil.copyfile(seg_json, preview)
+            seg_json = preview
+        data = request or detect_songs(cfg, args.date, srt_path, seg_json, force=args.redetect,
                             expected_titles=expected_titles)
-        if expected_titles:
+        if expected_titles and not request:
             cross_validate_titles(data["songs"], expected_titles)
             data["kdocs_expected"] = expected_titles
-            io.open(seg_json, "w", encoding="utf-8", newline="").write(
-                json.dumps(data, ensure_ascii=False, indent=2))
+            delivery.atomic_json(seg_json, data)
         all_songs = [s for s in data["songs"] if s["confidence"] >= args.min_confidence]
         songs = all_songs[:args.limit] if args.limit else list(all_songs)
         # --only：按**原始序号**挑歌（不受 --limit 影响），便于只重渲某一首
@@ -2743,256 +2777,173 @@ def main():
         srt_entries = parse_srt(srt_path)
         log("转写索引：%d 条（本场共用，不逐首重读）" % len(srt_entries))
 
-        title_count = {}
-        qc_fail = 0
-        for idx, seg in enumerate(songs, 1):
-            title = seg["title_guess"]
-            title_count[title] = title_count.get(title, 0) + 1
-            disp = title if title_count[title] == 1 else "%s(%d)" % (title, title_count[title])
-            base = out_basename(args.date, sanitize(disp))   # 统一命名格式
-            out_mp4 = os.path.join(out_dir, base + ".mp4")
-            out_mp3 = os.path.join(out_dir, base + ".mp3")
-            log("[%d/%d] %s  %s~%s  conf=%.2f" % (
-                idx, len(songs), disp, seg["start_hms"], seg["end_hms"], seg["confidence"]))
+        selected = {id(seg) for seg in songs}
+        for seg, pid, disp, prev in delivery.assign(data["songs"], args.date, src, old, sanitize):
+            if id(seg) not in selected:
+                continue
+            log("%s %s~%s" % (disp, seg["start_hms"], seg["end_hms"]))
             if args.dry_run:
                 continue
-            ref_extra = {}
-            _skipped = False
-            if os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1048576 and not args.force:
-                log("  成品已存在，跳过（--force 可强制重渲）")
-                _skipped = True
-                # ⚠ 跳过分支必须把上一轮的坐标字段捞回来（2026-12-13 事故）：
-                # 否则 manifest 里 head_pad / cover_sec / tail_sec 全丢 → QC 的
-                # tail_guard 归零（片尾渐隐黑场被 V03 判 BLOCK），L09 的 cover
-                # 补偿也丢（轴偏差量不出来）——「三首全绿但实际全慢」的一半原因。
-                if os.path.exists(mf):
-                    try:
-                        for _s in json.load(io.open(mf, encoding="utf-8")).get("songs", []):
-                            if _s.get("title") == disp and _s.get("mp4"):
-                                ref_extra = {k: _s[k] for k in
-                                             ("cut_start", "cut_end", "head_pad",
-                                              "cover_sec", "tail_sec", "fade_sec",
-                                              "artist", "album", "album_year",
-                                              "orig_duration_s", "note")
-                                             if k in _s}
-                                break
-                    except Exception:
-                        pass
-            else:
-                if args.raw_cut:
-                    t0 = time.time()
-                    seg["date"] = args.date
-                    cut_one(ffmpeg, src, seg, out_mp4, out_mp3, fast_copy=args.fast_copy)
-                    log("  原始切割完成，耗时 %.0fs" % (time.time() - t0))
+            if seg.get("needs_review"):
+                log("待人工复核：" + disp)
+                qc_fail += 1
+                continue
+            tmp = None
+            try:
+                if not args.force and not NO_RENDER and delivery.delivered(prev):
+                    out_mp4 = prev["mp4"]
+                    ref_extra = dict(prev)
+                    _skipped = True
+                    stage = None
                 else:
-                    try:
-                        ref_extra = produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp,
+                    _skipped = False
+                    tmp = tempfile.mkdtemp(dir=render_tmp_dir(args.workdir, args.date))
+                    stage = os.path.join(tmp, "candidate")
+                    os.mkdir(stage)
+                    base = out_basename(args.date, sanitize(disp))
+                    out_mp4 = os.path.join(stage, base + ".mp4")
+                    out_mp3 = os.path.join(stage, base + ".mp3")
+                    ref_extra = {}
+                    if args.raw_cut:
+                        seg["date"] = args.date
+                        cut_one(ffmpeg, src, seg, out_mp4, out_mp3, fast_copy=args.fast_copy)
+                    else:
+                        ref_extra = produce_one(ffmpeg, ffprobe, src, seg, stage, disp,
                                                 args.date, args.workdir,
                                                 srt_entries=srt_entries,
                                                 scheme_override=args.scheme)
-                    except PreRenderGateError as e:
-                        # 渲染前就被拦下：本首不出片，但**不牵连同场其他首**
-                        log("  ✗ " + str(e).replace("\n", "\n  "))
-                        qc_fail += 1
-                        # 闸门拦截**不能**把上一轮已经出片的条目清成空壳：那会让
-                        # manifest 与磁盘上的成片脱节（QC 崩在 abspath(None)，
-                        # 人还以为这首从没渲过）。已有成片时保留其字段，只追加记录。
-                        _keep = {}
-                        try:
-                            if os.path.exists(mf):
-                                for _s in json.load(io.open(mf, encoding="utf-8")).get("songs", []):
-                                    if _s.get("title") == disp and _s.get("mp4") \
-                                            and os.path.exists(_s["mp4"]):
-                                        _keep = _s
-                                        break
-                        except Exception:
-                            _keep = {}
-                        _entry = dict(_keep) if _keep else {
-                            "title": disp, "title_guess": seg["title_guess"],
-                            "start": seg["start_hms"], "end": seg["end_hms"],
-                            "confidence": seg["confidence"],
-                            "mp4": None, "specs": {}, "specs_ok": False,
-                            "renderer": "blocked-by-gate",
-                        }
-                        _entry["gate_blocked"] = str(e)[:400]
-                        manifest["songs"].append(_entry)
-                        continue
-            specs = verify_specs(ffprobe, out_mp4)
-            # 规格判据统一走 songcut/spec.py（分辨率集合 / 帧率集合 / 码率安全区）。
-            ok, _spec_fails = SPEC.check(specs)
-            for _f in _spec_fails:
-                log("  ✗ " + _f)
-            if ref_extra:
-                # cover_sec 必须算进来：片头封面 3s 是**画面独有**的，成片时长 =
-                # 切点跨度 + head_pad + cover_sec。漏了它每首都会误报「时长偏差超 1.5s」（§166.4）。
-                # tail_sec 同理：结尾黑场也是画面独有的（§178）。
-                want = (ref_extra["cut_end"] - ref_extra["cut_start"]
-                        + ref_extra.get("head_pad", 0) + ref_extra.get("cover_sec", 0)
-                        + ref_extra.get("tail_sec", 0))
-                if abs(specs["duration"] - want) > 1.5:
-                    ok = False
-                    log("  ⚠ 成片时长 %.2fs 与音频 %.2fs 偏差超 1.5s" % (specs["duration"], want))
-            log("  规格：%sx%s @%.2ffps %s %d kbps / %s %d kbps %.1fs %.0fMB %s" % (
-                specs["width"], specs["height"], specs["fps"], specs["video_codec"],
-                specs["video_bitrate_kbps"], specs["audio_codec"], specs["audio_bitrate_kbps"],
-                specs["duration"], specs["size_mb"],
-                "✓" if ok else "✗ 规格不符"))
-            entry = {
-                "title": disp, "title_guess": seg["title_guess"],
-                "title_source": seg.get("title_source", "llm"),
-                "start": seg["start_hms"], "end": seg["end_hms"],
-                "confidence": seg["confidence"], "evidence": seg.get("evidence", []),
-                "mp4": out_mp4, "mp3": out_mp3, "specs": specs, "specs_ok": ok,
-                "renderer": ("raw-cut" if args.raw_cut
-                             else ("player-4k60" if OUT_RES >= 2 else "player-1080p60")),
-                "skipped": _skipped,
-                **ref_extra,
-            }
-            # ── 成片自检（判定化）：只解码成片，不重渲。失败项带帧号/时间码/行号 + 修复建议 ──
-            if QC and not getattr(args, "no_qc", False):
-                try:
-                    rep = QC.run_qc(out_mp4, entry=entry, ffmpeg=ffmpeg,
-                                    deep=getattr(args, "qc_deep", False))
-                    entry["qc"] = {"passed": rep["passed"], "elapsed_s": rep["elapsed_s"],
-                                   "n_block": len(rep["blockers"]), "n_warn": len(rep["warnings"]),
-                                   "blockers": [{"id": b["id"], "name": b["name"],
-                                                 "detail": b["detail"], "fix": b["fix"]}
-                                                for b in rep["blockers"]]}
-                    log("  自检：%s（%d BLOCK / %d WARN，%.0fs，未重渲）" % (
-                        "通过 ✓" if rep["passed"] else "不通过 ✗",
-                        len(rep["blockers"]), len(rep["warnings"]), rep["elapsed_s"]))
-                    for b in rep["blockers"]:
-                        log("    ✗ %s %s：%s" % (b["id"], b["name"], b["detail"][:150]))
-                        log("      修复：%s" % (b["fix"] or "")[:200])
-                    if not rep["passed"]:
-                        qc_fail += 1
-                except Exception as e:
-                    log("  ⚠ 自检运行失败（不影响出片）：%s" % str(e)[:160])
-            elif not QC:
-                log("  自检：不可用（songcut.qc 导入失败：%s）" % str(_QC_IMPORT_ERR)[:120])
-            # ── G8 歌词轴独立复测（2026-12-13 事故后新增）────────────────────
-            # 为什么必须单独一道：L09 的锚点来自 vocal_activity（纯音频），而修羅場
-            # 的轴正是「吸附到 vocal_activity 乐句起点」建出来的——两者同源，整轴
-            # 晚 0.96s 时一起偏，QC 全绿放行，用户听到的却是「歌词慢了 1 秒」。
-            # lrc_drift_check 走「窗口 ASR 文本 ↔ 歌词字符序列」的 LCS 反推，与轴
-            # 不同源，能直接量出整轴常数偏移（本次实测 +0.96s，与听感吻合）。
-            # 纯英文歌会报「没有可用歌词行」→ 记日志不拦（判据不适用）。
-            if QC and not getattr(args, "no_qc", False):
-                _lrc_side = os.path.splitext(out_mp4)[0] + ".lrc"
-                if os.path.exists(_lrc_side):
+                if _skipped:
+                    out_mp3 = prev.get("mp3")
+                specs = verify_specs(ffprobe, out_mp4)
+                # 规格判据统一走 songcut/spec.py（分辨率集合 / 帧率集合 / 码率安全区）。
+                ok, _spec_fails = SPEC.check(specs)
+                for _f in _spec_fails:
+                    log("  ✗ " + _f)
+                if "cut_start" in ref_extra and "cut_end" in ref_extra:
+                    # cover_sec 必须算进来：片头封面 3s 是**画面独有**的，成片时长 =
+                    # 切点跨度 + head_pad + cover_sec。漏了它每首都会误报「时长偏差超 1.5s」（§166.4）。
+                    # tail_sec 同理：结尾黑场也是画面独有的（§178）。
+                    want = (ref_extra["cut_end"] - ref_extra["cut_start"]
+                            + ref_extra.get("head_pad", 0) + ref_extra.get("cover_sec", 0)
+                            + ref_extra.get("tail_sec", 0))
+                    if abs(specs["duration"] - want) > 1.5:
+                        ok = False
+                        log("  ⚠ 成片时长 %.2fs 与音频 %.2fs 偏差超 1.5s" % (specs["duration"], want))
+                log("  规格：%sx%s @%.2ffps %s %d kbps / %s %d kbps %.1fs %.0fMB %s" % (
+                    specs["width"], specs["height"], specs["fps"], specs["video_codec"],
+                    specs["video_bitrate_kbps"], specs["audio_codec"], specs["audio_bitrate_kbps"],
+                    specs["duration"], specs["size_mb"],
+                    "✓" if ok else "✗ 规格不符"))
+                entry = {
+                    "title": disp, "title_guess": seg["title_guess"],
+                    "title_source": seg.get("title_source", "llm"),
+                    "start": seg["start_hms"], "end": seg["end_hms"],
+                    "confidence": seg["confidence"], "evidence": seg.get("evidence", []),
+                    "mp4": out_mp4, "mp3": out_mp3, "specs": specs, "specs_ok": ok,
+                    "renderer": ("raw-cut" if args.raw_cut
+                                 else ("player-4k60" if OUT_RES >= 2 else "player-1080p60")),
+                    "skipped": _skipped,
+                    **ref_extra,
+                }
+                entry.update(specs=specs, specs_ok=ok)
+                # ── 成片自检（判定化）：只解码成片，不重渲。失败项带帧号/时间码/行号 + 修复建议 ──
+                if QC and not getattr(args, "no_qc", False):
                     try:
-                        _np = subprocess.run(
-                            [sys.executable, os.path.join("tools", "lrc_drift_check.py"),
-                             "--media", out_mp4, "--lrc", _lrc_side,
-                             "--pad", "%.3f" % float(entry.get("cover_sec") or 0.0)],
-                            capture_output=True, text=True, encoding="utf-8",
-                            errors="replace")
-                        _so = (_np.stdout or "") + (_np.stderr or "")
-                        _md = re.search(r"中位偏差\s*([+-]?[0-9.]+)s", _so)
-                        _mp = re.search(r"残差 P90 ([0-9.]+)s", _so)
-                        _p90q = float(_mp.group(1)) if _mp else 9.9
-                        # 覆盖率闸门（2026-12-14）：日语歌 FunASR 转写与歌词字面几乎对不上，
-                        # 修羅場 实测只匹配到 85/1037 字（8%），中位 +2.57 全是错配噪声，
-                        # 而 P90 1.99 刚好卡在判据线上 -> 误拦好片。覆盖率低就不许下结论。
-                        _mc = re.search(r"LCS 覆盖率\s*([0-9.]+)%", _so)
-                        _cov = float(_mc.group(1)) if _mc else 100.0
-                        if _md is None:
-                            log("  G8 轴复测：无法反推（多为英文歌/短句），放行不拦")
-                        else:
-                            _off = float(_md.group(1))
-                            log("  G8 轴复测：整轴中位 %+.2fs（独立 ASR 反推，非同一检测器）" % _off)
-                            # ⚠ 中位只有在「逐行残差干净」时才可信：日语念白/重复副歌会让
-                            # drift_check 的 LCS 反推整段漂移（12/13 修羅場 P90 3.49s、中位
-                            # +1.95s，而滑窗 16 行给的是 +0.00s）。P90 差就直接降级成提示。
-                            if _cov < 30.0:
-                                log("    （LCS 覆盖率仅 %.0f%%，字面匹配不足，中位 %+.2fs 判为噪声，不拦）"
-                                    % (_cov, _off))
-                            elif abs(_off) > 0.60 and _p90q <= 2.0:
-                                _qb = entry.get("qc") or {}
-                                _qb.setdefault("blockers", []).append({
-                                    "id": "G8", "name": "歌词轴独立复测",
-                                    "detail": "整轴中位 %+.2fs（阈值 0.60）——轴与人声不同步" % _off,
-                                    "fix": "按该偏移整轴平移 segments/ov_<歌名>.lrc 后重渲"})
-                                _qb["n_block"] = _qb.get("n_block", 0) + 1
-                                _qb["passed"] = False
-                                entry["qc"] = _qb
-                                qc_fail += 1
-                                log("    ✗ G8 歌词轴整轴偏 %+.2fs → 拦（不交付）" % _off)
-                            elif abs(_off) > 0.35:
-                                if _p90q > 2.0:
-                                    log("      （P90 %.2fs 偏大，逐行匹配噪声高，仅供参考）" % _p90q)
-                                log("    ⚠ G8 轴偏差 %+.2fs（>0.35，未达拦截线，留意听感）" % _off)
-                    except Exception as _e:
-                        log("  ⚠ G8 轴复测失败（不影响出片）：%s" % str(_e)[:120])
-            manifest["songs"].append(entry)
-
-    # 4. 清理：视频验证通过后删除 MP3 与临时文件（--keep-mp3 可保留）
-    if not args.dry_run and manifest["songs"]:
-        n_clean = cleanup_outputs(manifest, seg_dir, keep_mp3=args.keep_mp3)
-        if args.keep_mp3:
-            log("保留 MP3（--keep-mp3）")
-        elif n_clean:
-            log("清理完成：%d 个 MP3/临时文件已删除，仅保留视频成品" % n_clean)
-        else:
-            log("无待清理文件")
-
-    mf = os.path.join(out_dir, "manifest.json")
-    # ⚠ 局部重渲（--limit/--only）时，manifest 只含本轮处理的歌 → 其余条目会被抹掉，
-    #   而 manifest 是重切的唯一钥匙（2026-10-08 连踩 3 次后才修）。
-    #   规则：若本轮只处理了部分歌曲，则从旧 manifest 里把「未处理且仍在磁盘上」的条目原样带回。
-    _partial = False
-    try:
-        _allseg = []
-        for _f in sorted(os.listdir(seg_dir)):
-            if _f.endswith(".json") and _f.startswith(ymd):
-                try:
-                    _d = json.load(io.open(os.path.join(seg_dir, _f), encoding="utf-8"))
-                    _allseg += [s for s in (_d.get("songs") or [])
-                                if s.get("confidence", 0) >= args.min_confidence]
-                except Exception:
-                    pass
-        _done = {s["title"] for s in manifest["songs"]}
-        _carry = [s for s in _allseg
-                  if s.get("title_guess") not in _done and s.get("title_guess")]
-        if _carry:
-            _old = {}
-            if os.path.exists(mf):
-                try:
-                    for s in json.load(io.open(mf, encoding="utf-8")).get("songs", []):
-                        _old[s.get("title")] = s
-                except Exception:
-                    _old = {}
-            for _c in _carry:
-                _t = _c["title_guess"]
-                _prev = _old.get(_t)
-                # 带回上一轮的完整条目（带 lrc_path/cut_start 等），而不是裸 segments 数据
-                manifest["songs"].append(_prev if _prev else {
-                    "title": _t, "title_guess": _t,
-                    "title_source": _c.get("title_source", "llm"),
-                    "start": _c.get("start_hms"), "end": _c.get("end_hms"),
-                    "confidence": _c.get("confidence"), "evidence": _c.get("evidence", []),
-                    "mp4": os.path.join(out_dir, out_basename(
-                        args.date, sanitize(_t)) + ".mp4"),
-                    "specs": (_prev or {}).get("specs", {}),
-                    "specs_ok": (_prev or {}).get("specs_ok", False),
-                    "renderer": (_prev or {}).get("renderer", ""),
-                })
-            _partial = True
-            log("⚠ 局部重渲：已从旧 manifest 带回 %d 首未处理的条目（%s）"
-                % (len(_carry), "、".join(c["title_guess"] for c in _carry)))
-    except Exception as e:
-        log("  ⚠ manifest 带入未处理条目失败（%s）：%s" % (type(e).__name__, str(e)[:120]))
-
-    io.open(mf, "w", encoding="utf-8", newline="").write(
-        json.dumps(manifest, ensure_ascii=False, indent=2))
-    n_ok = sum(1 for s in manifest["songs"] if s["specs_ok"])
-    n_qc = sum(1 for s in manifest["songs"] if (s.get("qc") or {}).get("passed"))
-    log("=== 完成：共 %d 首，规格达标 %d 首，自检通过 %d 首；manifest → %s ===" % (
-        len(manifest["songs"]), n_ok, n_qc, mf))
-    if getattr(args, "qc_strict", True) and qc_fail:
-        log("⚠ 严格模式：%d 首未通过自检，退出码 3" % qc_fail)
-        return 3
-    return 0
+                        rep = QC.run_qc(out_mp4, entry=entry, ffmpeg=ffmpeg,
+                                        deep=getattr(args, "qc_deep", False))
+                        entry["qc"] = {"passed": rep["passed"], "elapsed_s": rep["elapsed_s"],
+                                       "n_block": len(rep["blockers"]), "n_warn": len(rep["warnings"]),
+                                       "blockers": [{"id": b["id"], "name": b["name"],
+                                                     "detail": b["detail"], "fix": b["fix"]}
+                                                    for b in rep["blockers"]]}
+                        log("  自检：%s（%d BLOCK / %d WARN，%.0fs，未重渲）" % (
+                            "通过 ✓" if rep["passed"] else "不通过 ✗",
+                            len(rep["blockers"]), len(rep["warnings"]), rep["elapsed_s"]))
+                        for b in rep["blockers"]:
+                            log("    ✗ %s %s：%s" % (b["id"], b["name"], b["detail"][:150]))
+                            log("      修复：%s" % (b["fix"] or "")[:200])
+                        if not rep["passed"]:
+                            raise RuntimeError("自检未通过")
+                    except Exception as e:
+                        raise RuntimeError("自检失败：%s" % e) from e
+                elif not QC:
+                    log("  自检：不可用（songcut.qc 导入失败：%s）" % str(_QC_IMPORT_ERR)[:120])
+                # ── G8 歌词轴独立复测（2026-12-13 事故后新增）────────────────────
+                # 为什么必须单独一道：L09 的锚点来自 vocal_activity（纯音频），而修羅場
+                # 的轴正是「吸附到 vocal_activity 乐句起点」建出来的——两者同源，整轴
+                # 晚 0.96s 时一起偏，QC 全绿放行，用户听到的却是「歌词慢了 1 秒」。
+                # lrc_drift_check 走「窗口 ASR 文本 ↔ 歌词字符序列」的 LCS 反推，与轴
+                # 不同源，能直接量出整轴常数偏移（本次实测 +0.96s，与听感吻合）。
+                # 纯英文歌会报「没有可用歌词行」→ 记日志不拦（判据不适用）。
+                if QC and not getattr(args, "no_qc", False):
+                    _lrc_side = os.path.splitext(out_mp4)[0] + ".lrc"
+                    if os.path.exists(_lrc_side):
+                        try:
+                            _np = subprocess.run(
+                                [sys.executable, os.path.join(ROOT, "tools", "lrc_drift_check.py"),
+                                 "--media", out_mp4, "--lrc", _lrc_side,
+                                 "--pad", "%.3f" % float(entry.get("cover_sec") or 0.0)],
+                                capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", check=True, timeout=1800)
+                            _so = (_np.stdout or "") + (_np.stderr or "")
+                            _md = re.search(r"中位偏差\s*([+-]?[0-9.]+)s", _so)
+                            _mp = re.search(r"残差 P90 ([0-9.]+)s", _so)
+                            _p90q = float(_mp.group(1)) if _mp else 9.9
+                            # 覆盖率闸门（2026-12-14）：日语歌 FunASR 转写与歌词字面几乎对不上，
+                            # 修羅場 实测只匹配到 85/1037 字（8%），中位 +2.57 全是错配噪声，
+                            # 而 P90 1.99 刚好卡在判据线上 -> 误拦好片。覆盖率低就不许下结论。
+                            _mc = re.search(r"LCS 覆盖率\s*([0-9.]+)%", _so)
+                            _cov = float(_mc.group(1)) if _mc else 100.0
+                            if _md is None:
+                                log("  G8 轴复测：无法反推（多为英文歌/短句），放行不拦")
+                            else:
+                                _off = float(_md.group(1))
+                                log("  G8 轴复测：整轴中位 %+.2fs（独立 ASR 反推，非同一检测器）" % _off)
+                                # ⚠ 中位只有在「逐行残差干净」时才可信：日语念白/重复副歌会让
+                                # drift_check 的 LCS 反推整段漂移（12/13 修羅場 P90 3.49s、中位
+                                # +1.95s，而滑窗 16 行给的是 +0.00s）。P90 差就直接降级成提示。
+                                if _cov < 30.0:
+                                    log("    （LCS 覆盖率仅 %.0f%%，字面匹配不足，中位 %+.2fs 判为噪声，不拦）"
+                                        % (_cov, _off))
+                                elif abs(_off) > 0.60 and _p90q <= 2.0:
+                                    _qb = entry.get("qc") or {}
+                                    _qb.setdefault("blockers", []).append({
+                                        "id": "G8", "name": "歌词轴独立复测",
+                                        "detail": "整轴中位 %+.2fs（阈值 0.60）——轴与人声不同步" % _off,
+                                        "fix": "按该偏移整轴平移 segments/ov_<歌名>.lrc 后重渲"})
+                                    _qb["n_block"] = _qb.get("n_block", 0) + 1
+                                    _qb["passed"] = False
+                                    entry["qc"] = _qb
+                                    raise RuntimeError("G8 未通过")
+                                    log("    ✗ G8 歌词轴整轴偏 %+.2fs → 拦（不交付）" % _off)
+                                elif abs(_off) > 0.35:
+                                    if _p90q > 2.0:
+                                        log("      （P90 %.2fs 偏大，逐行匹配噪声高，仅供参考）" % _p90q)
+                                    log("    ⚠ G8 轴偏差 %+.2fs（>0.35，未达拦截线，留意听感）" % _off)
+                        except Exception as _e:
+                            raise RuntimeError("G8 轴复测失败：%s" % _e) from _e
+                if args.no_qc or not QC or NO_RENDER or not delivery.delivered(entry):
+                    raise RuntimeError("未满足交付条件")
+                entry.update(performance_id=pid, source=src, skipped=_skipped)
+                if not _skipped or not prev.get("performance_id"):
+                    if _skipped:
+                        delivery.atomic_json(mf, dict(manifest, songs=[
+                            entry if e is prev else e for e in manifest["songs"]]))
+                        prev.update(entry)
+                    else:
+                        delivery.publish(stage, mf, manifest, entry, prev, args.keep_mp3)
+                completed += 1
+            except Exception as exc:
+                qc_fail += 1
+                log("  ✗ %s：%s" % (disp, exc))
+            finally:
+                if tmp and not NO_RENDER and not any(x.endswith(".render.mp4") for x in os.listdir(tmp)):
+                    shutil.rmtree(tmp, ignore_errors=True)
+    if args.dry_run:
+        log("预览结束，未交付")
+        return 0
+    log("交付 %d 首，失败或待复核 %d 首" % (completed, qc_fail))
+    return 0 if completed and not qc_fail else 3
 
 
 if __name__ == "__main__":
