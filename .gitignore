@@ -1,0 +1,81 @@
+# ---- 本机配置（含真实路径 / 账号 / 私人歌单地址，绝不入库）----
+config.json
+config.local.json
+*.local.txt
+*.local.json
+
+# ---- 运行时产物与业务数据 ----
+cuts/
+segments/
+transcript/out/
+_media_cache/
+# 歌词/封面抓取缓存落到项目根时同样不入库（lyrics_fetch 的 cache_dir 曾指向根目录）
+_cover_*.img
+_lrc_*.json
+_trash/
+# _render_tmp/ = 渲染中间产物（mjpeg/分段mp4/concat），运行时产物，可整体删
+_render_tmp/
+# _trash/ = 重渲前的旧片备份（运行时产物，可安全删）
+# _cache/ = 准备阶段的结果缓存（LLM 分块窗口等，按 SRT 指纹失效，可整体删）
+_cache/
+kdocs_songs.json
+song_library.txt
+_render_job.json
+*.render.mp4
+
+# ---- 私有素材（第三方美术作品的本地副本）----
+_private_assets/
+
+# ---- 开发期归档（一次性脚本 / 旧版备份 / 构建产物）----
+archive/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# ---- Node ----
+node_modules/
+package-lock.json
+
+# ---- 编辑器与系统 ----
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 中间产物（波形切片/CTC 分段/临时 wav）
+_tmp/
+_tmp_ctcseg/
+_tmp_phrase/
+_tmp_char/
+_tmp_slide/
+_tmp_drift/
+_tmp_refine/
+_tmpwav/
+_chk/
+# 每次歌切验收的临时截图与日志（ repo 根，形如 _chk1128/、_chk1128_render.log）
+_chk*
+_tmpctc/
+
+# ---- 每日检测报告（含本机绝对路径，属于运行时产物）----
+reports/
+
+# agent 运行时目录
+.workbuddy/
+
+# ---- 开源方案研究用的 clone（129MB，含上游完整历史，不入库）----
+_ref/
+
+# JIZURA 引擎 bundle（2.2MB），由 tools/build_jz_bundle.mjs 从上游 src/*.js 拼接生成。
+# 2026-11-01 改为**入库**：MIT 允许随代码分发（许可证已在本目录），
+# 否则 _ref/ 与 vendor/*.js 双双被忽略 ⇒ 换台机器 clone 下来 JIZURA 通道永久缺失。
+# 重生成：node tools/build_jz_bundle.mjs --check（只比对）→ 去掉 --check 才写盘。
+renderer/pv/vendor/*.js
+!renderer/pv/vendor/jizura_engine.js
+
+# 内部规则与历史经验（含本机路径/主播信息，仅本地保留，不随仓库公开）
+RULES.md

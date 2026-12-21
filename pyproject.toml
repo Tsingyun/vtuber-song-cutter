@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "songcut"
+version = "1.0.0"
+description = "vtuber 歌切：转写→识别→切点→歌词对齐→4K60 显卡渲染→QC"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+dependencies = [
+  "numpy>=1.26",
+  "requests>=2.31",
+  "Pillow>=10.0",
+  "moderngl>=5.8",
+  "opencv-python-headless>=4.8",
+  "opencc-python-reimplemented>=0.1.7",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+packages = ["songcut"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+python_files = ["test_*.py"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"

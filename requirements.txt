@@ -1,0 +1,17 @@
+# Python 依赖（歌切管线本体）
+# 安装：python -m pip install -r requirements.txt
+numpy>=1.26
+requests>=2.31
+Pillow>=10.0
+moderngl>=5.8
+opencv-python-headless>=4.8
+opencc-python-reimplemented>=0.1.7   # 繁体歌词 → 简体（缺失时歌词会保留港台繁体字形）
+
+# ---------------------------------------------------------------------------
+# 非 Python 依赖（需自行安装，不在本文件管辖范围）：
+#   · ffmpeg / ffprobe —— 解码、混流、抽帧，需含 NVENC（h264_nvenc）。建议 6.0+。
+#     安装后在 config.json 的 runtime.ffmpeg / runtime.ffprobe 填绝对路径，
+#     或确保其在 PATH 中。
+#   · NVIDIA 显卡驱动 —— 渲染器走 NVDEC 解码 + OpenGL 合成 + NVENC 编码。
+#   · Node.js 18+（可选）—— 拉取在线歌单表用；不配歌单地址则不需要。
+# ---------------------------------------------------------------------------
