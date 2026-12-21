@@ -684,6 +684,14 @@ def _detect_chunked(cfg, entries, lib, expected_titles, out_json, chunk_sec,
     return _merge_song_items(items), failed
 
 
+def same_path(a, b):
+    """路径比较不受分隔符/相对写法影响（D:/x 与 D:\\x 视为同一文件）。"""
+    try:
+        return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+    except (TypeError, ValueError):
+        return a == b
+
+
 def detect_songs(cfg, date, srt_path, out_json, force=False, expected_titles=None):
     fingerprint = memo.content_key(srt_path)
     pending = str(out_json) + ".pending"
@@ -691,7 +699,7 @@ def detect_songs(cfg, date, srt_path, out_json, force=False, expected_titles=Non
         data = json.load(io.open(out_json, encoding="utf-8"))
         log("识别缓存已存在：%s（%d 首，--redetect 可重跑）" % (out_json, len(data.get("songs", []))))
         if (data.get("date", date) == date and data.get("complete", True) and data.get("srt_sha256", fingerprint) == fingerprint
-                and not data.get("failed_chunks") and data.get("srt", srt_path) == srt_path):
+                and not data.get("failed_chunks") and same_path(data.get("srt"), srt_path)):
             return data
 
     entries = parse_srt(srt_path)
@@ -2671,7 +2679,7 @@ def _sessions(args):
             if os.path.exists(saved):
                 with open(saved, encoding="utf8") as f:
                     args.snapshot = json.load(f)
-                if args.snapshot["source"] != src or args.snapshot["date"] != args.date:
+                if not same_path(args.snapshot.get("source"), src) or args.snapshot["date"] != args.date:
                     log("重制快照场次不匹配")
                     return 2
                 paths = [args.snapshot["srt"]]
@@ -2723,7 +2731,7 @@ def _run(args):
     if args.request_file:
         with open(args.request_file, encoding="utf8") as f:
             request = json.load(f)
-        if request["date"] != args.date or request["source"] != args.src:
+        if request["date"] != args.date or not same_path(request.get("source"), args.src):
             raise ValueError("自动任务场次不匹配")
     if request:
         if not os.path.isfile(request["srt"]) or request["srt_sha256"] != memo.content_key(request["srt"]):
@@ -2803,7 +2811,7 @@ def _run(args):
                  "duration": round(vdur, 2)}, "songs": old}
 
     manifest.setdefault("sources", {})[src] = manifest["source_specs"]
-    if previous.get("source") and previous["source"] != src:
+    if previous.get("source") and not same_path(previous["source"], src):
         for row in old:
             row.setdefault("source", previous["source"])
         manifest["sources"].setdefault(previous["source"], previous.get("source_specs", {}))
@@ -2820,7 +2828,7 @@ def _run(args):
             if os.path.exists(path):
                 with open(path, encoding="utf8") as f:
                     cached = json.load(f)
-                if cached.get("srt", srt_path) == srt_path:
+                if same_path(cached.get("srt"), srt_path):
                     seg_json = path
         log("--- 场次：%s ---" % tag)
         if args.dry_run:

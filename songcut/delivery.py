@@ -66,6 +66,13 @@ def exclusive(path):
             yield
 
 
+def _path_norm(p):
+    try:
+        return os.path.normcase(os.path.abspath(str(p)))
+    except (TypeError, ValueError):
+        return str(p)
+
+
 def identity(date, src, start):
     key = [date, re.sub("_compressed$", "", Path(src).stem.casefold()), round(float(start), 3)]
     return hashlib.sha256(json.dumps(key).encode()).hexdigest()[:24]
@@ -90,7 +97,7 @@ def assign(songs, date, src, old, sanitize):
         while not prev and sanitize(disp).casefold() in reserved:
             e = reserved[sanitize(disp).casefold()]
             if (e and not e.get("performance_id") and e.get("start") == s["start_hms"]
-                    and e.get("source", src) == src):
+                    and _path_norm(e.get("source", src)) == _path_norm(src)):
                 prev = e
                 break
             n += 1
