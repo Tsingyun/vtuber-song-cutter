@@ -33,11 +33,21 @@ def atomic_json(path, data):
 @contextmanager
 def exclusive(path):
     # OS releases the lock even after an unclean exit.
-    with open(path, "a+b") as f:
-        f.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            deadline = time.monotonic() + 14400
+    if os.name == "nt":
+        # Windows 的字节锁是强制锁：持锁期间别的句柄连 open("a+b") 都会
+        # PermissionError，所以 open 和加锁都要在同一重试循环里等。
+        import msvcrt
+        deadline = time.monotonic() + 14400
+        while True:
+            try:
+                f = open(path, "a+b")
+                break
+            except PermissionError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(.1)
+        try:
+            f.seek(0)
             while True:
                 try:
                     msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
@@ -46,10 +56,14 @@ def exclusive(path):
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(.1)
-        else:
+            yield
+        finally:
+            f.close()
+    else:
+        with open(path, "a+b") as f:
             import fcntl
             fcntl.flock(f, fcntl.LOCK_EX)
-        yield
+            yield
 
 
 def identity(date, src, start):
