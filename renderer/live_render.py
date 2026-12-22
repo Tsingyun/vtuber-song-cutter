@@ -6,7 +6,7 @@
 · 复用旧版 MP4 输出链路（song_cutter → 本脚本 → ffmpeg 混流），不新建管线。
 · 与 renderer/gpu_render.py（A 唱片封面版）**并行存在**，旧版一行不动，可随时回退。
 · 解码走 NVDEC、合成走 OpenGL、编码走 NVENC —— 三段都在显卡上，中间只有两次
-  必要的内存搬运（源帧 nv12 下载 3.1MB/帧、成片 RGBA 回读 33MB/帧），
+  必要的内存搬运（源帧 nv12 下载 3.1MB/帧、4K 成片 RGB 回读 24.9MB/帧），
   这是「用 Python + ffmpeg 管道」这条链路无法消除的下限，已实测不是瓶颈。
 
 歌词版式与动效继承 A 方案（renderer/player/index.html drawLyrics）：
@@ -1423,9 +1423,16 @@ class LiveRenderer:
              "-frames:v", str(self.expected), "-pix_fmt", "nv12", "-f", "rawvideo", "-"],
             stdout=subprocess.PIPE)
         log("[live] 解码：NVDEC 1920x1080@%d（片段 %.1fs）" % (self.fps, dur))
-        self.enc = subprocess.Popen(
-            [ff, "-y", "-v", "error", "-stats",
-             "-f", "rawvideo", "-pix_fmt", "rgba",
+        self.channels = 4 if os.getenv("LIVE_RGBA") == "1" else 3
+        self.enc = subprocess.Popen(self._encoder_command(ff), stdin=subprocess.PIPE, bufsize=0)
+        log("[live] 编码：NVENC %dx%d@%d %s %.1f Mbps"
+            % (self.W, self.H, self.fps, self.preset, self.bitrate / 1e6))
+        self._start_workers()
+
+    def _encoder_command(self, ff):
+        # Alpha is needed during compositing only. Keep rawvideo tightly packed.
+        return [ff, "-y", "-v", "error", "-stats",
+             "-f", "rawvideo", "-pix_fmt", "rgb24" if self.channels == 3 else "rgba",
              "-s", "%dx%d" % (self.W, self.H),
              "-r", str(self.fps), "-i", "pipe:0",
              "-vf", "vflip",
@@ -1441,17 +1448,12 @@ class LiveRenderer:
              "-color_range", "tv",
              "-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:"
              "matrix_coefficients=1",
-             "-movflags", "+faststart", "-an", self.out],
-            stdin=subprocess.PIPE, bufsize=0)
-        log("[live] 编码：NVENC %dx%d@%d %s %.1f Mbps"
-            % (self.W, self.H, self.fps, self.preset, self.bitrate / 1e6))
+             "-movflags", "+faststart", "-an", self.out]
+
+    def _start_workers(self):
         self.fsize = 1920 * 1080
         self.csize = 960 * 540 * 2
-        # 回读 → 写编码管道 必须**异步**：
-        # 实测一帧 = 解码读 3.4ms + 绘制/回读 4.4ms + 写管道 11.0ms。
-        # 写管道是同步阻塞的（64KB 内核缓冲，一帧 33MB 要写 540 次），串起来就是 15ms/帧；
-        # 开一条写线程与渲染重叠后，整帧开销降到 max(11, 7.8) ≈ 11ms（66 → 90 fps）。
-        # 三缓冲：渲染写一块、编码读一块、手里备一块，谁都不等谁。
+        # Overlap the blocking pipe write with drawing, using bounded buffers.
         self._bufs = [bytearray(self._frame_bytes()) for _ in range(max(1, int(os.environ.get("LIVE_BUFS") or 3)))]
         self._free = queue.Queue()
         for b in self._bufs:
@@ -1464,7 +1466,7 @@ class LiveRenderer:
         self._writer.start()
 
     def _frame_bytes(self):
-        return self.W * self.H * 4
+        return self.W * self.H * self.channels
 
     def _exchange(self, q, *send):
         deadline = time.monotonic() + self.PIPE_TIMEOUT
@@ -1841,7 +1843,7 @@ class LiveRenderer:
         """回读到空闲缓冲 → 交给写线程（不阻塞渲染）。"""
         buf = self._exchange(self._free)
         self.fbo.use()
-        self.fbo.read_into(buf, components=4, dtype="f1")
+        self.fbo.read_into(buf, components=self.channels, dtype="f1")
         self._exchange(self._work, buf)
 
     def _draw_cover(self, i):

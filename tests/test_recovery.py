@@ -14,8 +14,9 @@ from songcut import asr_auto as asr
 
 
 @pytest.mark.parametrize("issue", ["decode", "encode", "short", "timeout", "write",
-                                   "count", "ok"])
+                                   "count", "ok", "rgba"])
 def test_gpu(tmp_path, monkeypatch, issue):
+    monkeypatch.setenv("LIVE_RGBA", "1" if issue == "rgba" else "0")
     target = tmp_path / "clip.mp4"
     target.write_bytes(b"old")
     r = live.LiveRenderer.__new__(live.LiveRenderer)
@@ -47,6 +48,7 @@ def test_gpu(tmp_path, monkeypatch, issue):
                 self.stdout = Reader(b"" if issue == "short" else bytes(1920 * 1080 * 3 // 2))
             else:
                 Path(cmd[-1]).write_bytes(b"new")
+                assert cmd[cmd.index("-pix_fmt") + 1] == ("rgba" if issue == "rgba" else "rgb24")
                 self.stdin = Writer()
 
         def poll(self):
@@ -63,14 +65,17 @@ def test_gpu(tmp_path, monkeypatch, issue):
 
     def render(i):
         r._exchange(r._decoded)
-        r._exchange(r._work, r._exchange(r._free))
+        def read(buf, components, dtype):
+            assert components == len(buf) == (4 if issue == "rgba" else 3)
+        r.fbo = SimpleNamespace(use=lambda: None, read_into=read)
+        r._emit()
 
     monkeypatch.setattr(live.subprocess, "Popen", Process)
     monkeypatch.setattr(live.subprocess, "check_output",
                         lambda *a, **kw: b"2" if issue == "count" else b"1")
     r.prepare = r._open_pipes
     r.render_frame = render
-    if issue == "ok":
+    if issue in ("ok", "rgba"):
         r.run()
         assert target.read_bytes() == b"new"
     else:

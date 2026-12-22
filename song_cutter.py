@@ -2153,7 +2153,7 @@ def _checkpoint_render(cache, job, workdir, ffmpeg, media):
         if params.get(k):
             params[k] = memo.content_key(params[k])
     fonts = {k: stages.fingerprint(font_path(k)) for k in FSRC}
-    cache.run("render", [media, params, fonts],
+    cache.run("render", [media, params, fonts, os.getenv("LIVE_RGBA")],
               lambda: render_player_video(workdir, job, ffmpeg),
               files=[job["out"]], code=("renderer/live_render.py", _render_player_video_live),
               packages=("moderngl", "numpy", "Pillow"))
