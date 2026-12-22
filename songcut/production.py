@@ -100,5 +100,3 @@ def receipt(job, performance, assets, axis, snapshots, dec, _album, _album_year,
             "scheme": dec["scheme"], "scheme_name": dec["name"],
             "scheme_reason": dec["reason"], "scheme_auto": dec["auto"],
             "scheme_signals": dec["signals"]}
-
-
