@@ -43,7 +43,7 @@ from pathlib import Path
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
-from songcut import chunks, delivery, memo, stages, production
+from songcut import chunks, delivery, memo, stages, production, transcript as structured
 from songcut import config as CFG                     # noqa: E402  集中配置（config.json）
 from songcut import lyrics_fetch                      # noqa: E402  歌词/封面自动匹配
 from songcut import lyric_align                       # noqa: E402  歌词时间轴对齐
@@ -190,6 +190,9 @@ def run(cmd, timeout=1800):
 
 # ---------------- SRT 解析 ----------------
 def parse_srt(path):
+    _, events = structured.load(path)
+    if events:
+        return [cue.entry() for cue in events if cue.text]
     txt = io.open(path, encoding="utf-8-sig").read()
     pat = re.compile(r"(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})\s*\n(.*?)(?=\n\n|\Z)", re.S)
     out = []
@@ -3033,8 +3036,8 @@ def _run(args):
 
         # ⚠ 整场 SRT 只在**本场开头**解析一次（原先写在逐首循环里，N 首就重复解析
         # N 次同一份 150 KB 文本）。produce_one 只按切点切片引用它，不修改。
-        srt_entries = cache.run("transcript", [stages.fingerprint(srt_path)],
-                                lambda: parse_srt(srt_path), code=(parse_srt, hms_to_sec), accept=bool)
+        srt_entries = cache.run("transcript", [stages.fingerprint(srt_path), memo.content_key(str(srt_path) + ".transcript.json")],
+                                lambda: parse_srt(srt_path), code=(parse_srt, hms_to_sec, "transcript"), accept=bool)
         if not srt_entries:
             raise ValueError("空字幕")
         log("转写索引：%d 条（本场共用，不逐首重读）" % len(srt_entries))

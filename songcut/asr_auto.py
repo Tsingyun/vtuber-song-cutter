@@ -20,7 +20,7 @@ import time
 import wave
 import tempfile
 import hashlib
-from songcut import chunks
+from songcut import chunks, stages, memo, transcript
 
 import numpy as np
 
@@ -30,7 +30,7 @@ MUSIC_TAGS = ("BGM", "Music", "Sing", "Song")
 #   以前只用它统计 music_chunks 就把标签抹掉了，歌词正文照写进字幕 →
 #   自动歌切无法区分「主播在唱」和「只是放了首BGM」，导致纯 BGM 被误判成演唱。
 #   现在保留为 cue 文本前缀（零宽、不破坏 (start,end,text) 三元组、不进 LLM 正文比对）。
-MUSIC_PREFIX = "\u266b"   # ♪
+MUSIC_PREFIX = transcript.MUSIC_PREFIX
 # 纯标点/语气符：SenseVoice 在无内容时也会吐「。」
 PUNCT_ONLY = re.compile(u"[\\s，。！？、；：,.!?;:~\u3000\u2026\u2018\u2019\u201c\u201d'\"()（）\\[\\]【】]+")
 
@@ -76,12 +76,24 @@ def transcribe_to_srt(video, out_srt, chunk=30.0, lang="zh", max_sec=None,
                       ffmpeg=None, device="cuda:0", quiet=True):
     """整场转写 → SRT。返回统计 dict（含音乐块占比，用于「有没有唱歌环节」的旁证）。
 
-    分块策略：固定 chunk 秒窗口，块内近静音（峰值 < 0.001）直接跳过，
+    分块策略：固定 chunk 秒窗口，块内近静音（峰值 < 0.05 或 RMS < 0.01）直接跳过，
     其余逐块推理；SenseVoice 事件标签（<|BGM|> 等）单独统计不写入正文。
     """
     t0 = time.time()
     tmp_dir = os.path.dirname(os.path.abspath(out_srt)) or "."
     os.makedirs(tmp_dir, exist_ok=True)
+    out_srt = str(out_srt)
+    if not np.isfinite(chunk) or chunk < 1:
+        raise ValueError("ASR chunk must be at least one second")
+    model = dict(engine="iic/SenseVoiceSmall", language=lang, device=device, chunk=chunk,
+                 revision=os.getenv("SONGCUT_MODEL_REV"), code=stages.versions("asr_auto", "transcript"),
+                 packages={p: stages.package(p) for p in ("torch", "funasr", "numpy")})
+    meta = dict(model=model, max_sec=max_sec, source=memo.content_key(video),
+                decoder=stages.StageCache(tmp_dir).tool(_ffmpeg_bin(ffmpeg)))
+    if memo.enabled() and meta["source"]:
+        previous, rows = transcript.load(out_srt)
+        if previous and rows and previous["meta"] == meta:
+            return dict(previous["stats"], srt=out_srt, reused=True, elapsed_s=round(time.time()-t0, 2))
     scratch = tempfile.TemporaryDirectory(dir=tmp_dir)
     cache_dir = os.path.abspath(out_srt) + ".chunks"
     tmp_dir = scratch.name
@@ -94,45 +106,51 @@ def transcribe_to_srt(video, out_srt, chunk=30.0, lang="zh", max_sec=None,
         sr = 16000
         total = len(x) / float(sr)
         step = int(chunk * sr)
-        m = _model(device)
+        m, events = None, []
         cues, music_chunks, skipped = [], 0, 0
         n_chunks = int(np.ceil(len(x) / float(step)))
         for i in range(n_chunks):
             seg = x[i * step:(i + 1) * step]
-            key = ["SenseVoiceSmall", lang, chunk, i, hashlib.sha256(seg).hexdigest()]
+            key = [model, i, hashlib.sha256(seg).hexdigest()]
             if len(seg) < sr:          # 尾部不足 1s 丢弃
-                chunks.checkpoint(cache_dir, key, lambda: "", index=i)
+                chunks.checkpoint(cache_dir, key, lambda: "", index=i, force=not memo.enabled())
                 break
             # 近静音块：实测开场待机段 rms≈0.01 / peak≈0.04，模型只会吐「。」
             if float(np.abs(seg).max()) < 0.05 or float(np.sqrt((seg * seg).mean())) < 0.01:
-                chunks.checkpoint(cache_dir, key, lambda: "", index=i)
+                chunks.checkpoint(cache_dir, key, lambda: "", index=i, force=not memo.enabled())
                 skipped += 1
                 continue
             def recognize():
+                nonlocal m
+                if m is None:
+                    m = _model(device)
                 _write_wav(chunk_wav, seg, sr)
                 r = m.generate(input=chunk_wav, cache={}, language=lang, use_itn=True,
                                batch_size_s=30, merge_vad=False, merge_length_s=5)
                 if not r or "text" not in r[0]:
                     raise ValueError("ASR 无返回")
-                return (r[0]["text"] or "").strip()
+                return transcript.recognition(r[0])
 
             try:
-                text = chunks.checkpoint(cache_dir, key, recognize, index=i)
+                result = chunks.checkpoint(cache_dir, key, recognize, index=i, force=not memo.enabled())
             except Exception as exc:
                 failed.append((i, str(exc)))
                 continue
+            text = result["raw"]
             if not text:
                 continue
             tags = TAG_RE.findall(text)
-            is_music = any(t.strip("<|>") in MUSIC_TAGS for t in tags)
-            if is_music:
+            music = [t.strip("<|>") for t in tags if t.strip("<|>") in MUSIC_TAGS]
+            if music:
                 music_chunks += 1
             body = TAG_RE.sub("", text).strip()
-            if not PUNCT_ONLY.sub("", body):          # 只剩标点的空句不写字幕
-                continue
-            # is_music 的块打上标记前缀（♪），下游据此判断「这段只有伴奏、没有主播人声」
-            cues.append((i * chunk, min((i + 1) * chunk, total),
-                         (MUSIC_PREFIX + body) if is_music else body))
+            if not PUNCT_ONLY.sub("", body):
+                body = ""
+            cue = transcript.Cue(i * step / sr, min((i + 1) * step / sr, total), body, i,
+                                 music, result["confidence"], result["speaker"])
+            events.append(cue)
+            if body:
+                cues.append(cue.entry())
             if not quiet and i % 50 == 0:
                 sys.stdout.write("  ASR %.0f/%.0fs（%d 句）\n" % ((i + 1) * chunk, total, len(cues)))
                 sys.stdout.flush()
@@ -154,12 +172,14 @@ def transcribe_to_srt(video, out_srt, chunk=30.0, lang="zh", max_sec=None,
             f.write("%d\n%s --> %s\n%s\n\n"
                     % (i, _srt_time(s), _srt_time(e), t))
     os.replace(f.name, out_srt)
-    return {"srt": out_srt, "cues": len(cues),
+    stats = {"srt": out_srt, "cues": len(cues),
             "chars": sum(len(t.lstrip(MUSIC_PREFIX)) for _a, _b, t in cues),
             "music_cues": sum(1 for _a, _b, t in cues if t.startswith(MUSIC_PREFIX)),
             "span_sec": round(total, 2), "chunks": n_chunks, "silent_chunks": skipped,
-            "music_chunks": music_chunks, "music_sec": round(music_chunks * chunk, 1),
+            "music_chunks": music_chunks, "music_sec": round(sum(c.end-c.start for c in events if c.music_events), 1),
             "engine": "FunASR/SenseVoiceSmall", "elapsed_s": round(time.time() - t0, 1)}
+    transcript.save(out_srt, meta, events, stats)
+    return stats
 
 
 def main():
