@@ -85,6 +85,8 @@ class StageCache:
         meta = normalize(dict(stage=name, inputs=inputs, algorithm=versions(*code),
                               schema=1, python=platform.python_version(),
                               dependencies={pkg: package(pkg) for pkg in packages}))
+        if "funasr" in packages or "torch" in packages:
+            meta["model_revision"] = os.getenv("SONGCUT_MODEL_REV")
         key = chunks.digest(meta)
         folder = self.root / name / key
         record = folder / "status.json"

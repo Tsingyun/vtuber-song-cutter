@@ -81,7 +81,7 @@ def search_by_lyric(phrase, limit=8, timeout=None):
     return out
 
 
-def identify_by_lines(lines, try_lines=3, limit=8):
+def identify_by_lines(lines, try_lines=3, limit=8, *, search=None):
     """对候选唱词逐行检索，合并出最可能的歌名（按命中次数排序，过滤伴奏/DEMO 变体）。"""
     picked = []
     for ln in (lines or []):
@@ -92,8 +92,11 @@ def identify_by_lines(lines, try_lines=3, limit=8):
         if len(picked) >= try_lines:
             break
     score = {}
+    results = {}
     for ln in picked:
-        for c in search_by_lyric(ln, limit=limit):
+        if ln not in results:
+            results[ln] = (search or search_by_lyric)(ln, limit=limit)
+        for c in results[ln]:
             if c["bad"]:
                 continue
             key = c["name"]

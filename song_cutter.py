@@ -680,7 +680,8 @@ def _detect_chunked(cfg, entries, lib, expected_titles, out_json, chunk_sec,
 
         try:
             items.extend(chunks.checkpoint(str(out_json) + ".chunks",
-                                          [cfg["summarize"], SYSTEM_PROMPT, prompt, lo, hi],
+                                          [cfg["summarize"], SYSTEM_PROMPT, prompt, lo, hi, MIN_SEC, MAX_SEC,
+                                           stages.versions(_detect_chunked, _parse_song_item)],
                                           recognize, force, index=i))
         except Exception as exc:
             failed.append((i, sec_to_hms(lo), sec_to_hms(hi), str(exc)[:120]))
@@ -697,20 +698,43 @@ def same_path(a, b):
 
 def detect_songs(cfg, date, srt_path, out_json, force=False, expected_titles=None):
     fingerprint = memo.content_key(srt_path)
+    lib = load_song_library()
+    signature = chunks.digest([cfg.get("summarize"), SYSTEM_PROMPT, USER_TMPL, expected_titles, lib,
+                               MIN_SEC, MAX_SEC, PAD_START, PAD_END, DETECT_CHUNK_CTX,
+                               stages.versions(_recognize, _detect_chunked, _parse_song_item, _merge_song_items,
+                                               _build_detect_prompt, parse_srt, "transcript")])
     pending = str(out_json) + ".pending"
     if os.path.exists(out_json) and not force and not os.path.exists(pending):
         data = json.load(io.open(out_json, encoding="utf-8"))
         log("识别缓存已存在：%s（%d 首，--redetect 可重跑）" % (out_json, len(data.get("songs", []))))
         if (data.get("date", date) == date and data.get("complete", True) and data.get("srt_sha256", fingerprint) == fingerprint
                 and not data.get("failed_chunks") and same_path(data.get("srt"), srt_path)):
-            return data
+            # Historical segments and human corrections remain authoritative.
+            if ("detection_key" not in data or data["detection_key"] == signature
+                    or data.get("generated_digest") != chunks.digest(data.get("songs"))):
+                return data
 
+    cache = stages.StageCache(os.path.dirname(os.path.abspath(out_json)), log)
+    result = cache.run(
+        "recognition", [fingerprint, signature, date, str(srt_path)],
+        lambda: _recognize(cfg, date, srt_path, out_json, force, expected_titles, lib,
+                           fingerprint, pending, signature),
+        code=(_recognize, _detect_chunked), refresh=force or os.path.exists(pending),
+        accept=lambda v: bool(v["songs"]) and v["complete"])
+    delivery.atomic_json(out_json, result)
+    if os.path.exists(pending):
+        os.remove(pending)
+    log("识别完成：%d 首 → %s" % (len(result["songs"]), out_json))
+    return result
+
+
+def _recognize(cfg, date, srt_path, out_json, force, expected_titles, lib,
+               fingerprint, pending, signature):
     entries = parse_srt(srt_path)
     lines = []
     for s, e, t in entries:
         lines.append("[%s] %s" % (sec_to_hms(s), t.replace("\n", " ")))
     transcript = "\n".join(lines)
-    lib = load_song_library()
     prompt = _build_detect_prompt(transcript, lib, expected_titles)
     log("转写规模：%d 句 / %d 字，歌单 %d 字" % (len(lines), len(transcript), len(lib)))
     sum_cfg = cfg.get("summarize") or {}
@@ -765,13 +789,9 @@ def detect_songs(cfg, date, srt_path, out_json, force=False, expected_titles=Non
         sng["start"], sng["end"] = max(0, s), e
         sng["start_hms"], sng["end_hms"] = sec_to_hms(sng["start"]), sec_to_hms(sng["end"])
 
-    result = {"version": 2, "complete": True, "srt_sha256": fingerprint,
+    return {"version": 2, "complete": True, "srt_sha256": fingerprint,
+              "detection_key": signature, "generated_digest": chunks.digest(cleaned),
               "date": date, "srt": srt_path, "songs": cleaned}
-    delivery.atomic_json(out_json, result)
-    if os.path.exists(pending):
-        os.remove(pending)
-    log("识别完成：%d 首 → %s" % (len(cleaned), out_json))
-    return result
 
 
 # ---------------- 视频定位与规格 ----------------
@@ -2142,8 +2162,9 @@ def _qc_inputs(mp4, entry, deep, cache, ffmpeg):
     fields = ("cut_start", "cut_end", "head_pad", "cover_sec", "tail_sec", "fade_sec",
               "orig_duration_s", "timeline_offset_s", "renderer", "title")
     stem = os.path.splitext(mp4)[0]
-    lyrics = [memo.content_key(entry.get(k) or stem + suffix) for k, suffix in
-              (("lrc_path", ".lrc"), ("lrc_src_path", ".src.lrc"))]
+    lyrics = [memo.content_key(entry[k]) for k in
+              ("lrc_path", "lrc", "lrc_src_path", "ref_lrc_path") if entry.get(k)]
+    lyrics.extend(memo.content_key(stem + suffix) for suffix in (".lrc", ".src.lrc"))
     return [stages.fingerprint(mp4), lyrics, {k: entry.get(k) for k in fields}, deep,
             cache.tool(ffmpeg), cache.tool(CFG.ffprobe())]
 
@@ -3004,12 +3025,11 @@ def _run(args):
             seg_json = preview
         data = request or detect_songs(cfg, args.date, srt_path, seg_json, force=args.redetect,
                                        expected_titles=expected_titles)
-        if not args.dry_run:
-            cache.run("recognition", [stages.fingerprint(srt_path), chunks.digest(data), expected_titles],
-                      lambda: data, code=(detect_songs, _detect_chunked, _parse_song_item),
-                      accept=lambda r: bool(r["songs"]) and r.get("complete", True))
         if expected_titles and not request:
+            generated = data.get("generated_digest") == chunks.digest(data["songs"])
             cross_validate_titles(data["songs"], expected_titles)
+            if generated:
+                data["generated_digest"] = chunks.digest(data["songs"])
             data["kdocs_expected"] = expected_titles
             delivery.atomic_json(seg_json, data)
         all_songs = [s for s in data["songs"] if s["confidence"] >= args.min_confidence]

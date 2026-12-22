@@ -24,6 +24,11 @@ def terms(lrc):
     return "cjk", grams if len(grams) >= 20 else set()
 
 
+def _token(mode, value):
+    # Mixed-language windows can contain English word pairs as well as strings.
+    return mode + (json.dumps(value) if isinstance(value, tuple) else value)
+
+
 def _init(db):
     db.executescript("""
         PRAGMA cache_size=-32768;
@@ -96,7 +101,7 @@ def _sync(db, library, workdir, resolve):
                     lrc, mode, len(tokens), row.get("song_id", row.get("id")), primary))
         db.executemany("INSERT OR IGNORE INTO titles VALUES(?,?)",
                        ((alias.casefold(), sid) for alias in [title, name, *aliases]))
-        db.executemany("INSERT INTO postings VALUES(?,?)", ((mode + t, sid) for t in tokens))
+        db.executemany("INSERT INTO postings VALUES(?,?)", ((_token(mode, t), sid) for t in tokens))
         changed += 1
     for sid in old.keys() - seen:
         _remove(db, sid)
@@ -105,9 +110,8 @@ def _sync(db, library, workdir, resolve):
 
 def _search(db, windows, minimum, limit):
     # The union score bounds every window from above. Always recompute actual window recall.
-    query = {mode + t for _, grams, words in windows
-             for mode, group in (("cjk", grams), ("latin", words)) for t in group
-             if isinstance(t, str)}
+    query = {_token(mode, t) for _, grams, words in windows
+             for mode, group in (("cjk", grams), ("latin", words)) for t in group}
     db.executemany("INSERT OR IGNORE INTO query VALUES(?)", ((t,) for t in query))
     rows = db.execute("""
         SELECT s.id,s.name,s.artist,s.version,s.duration,s.lrc,s.primary_row

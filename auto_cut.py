@@ -240,7 +240,8 @@ def llm_windows(cfg, entries, block=BLOCK_SEC, overlap=BLOCK_OVERLAP, max_blocks
 
             try:
                 windows = chunks.checkpoint(folder, [cfg["summarize"], SYS_LYRIC, prompt,
-                                                      t, end, total], recognize, index=n)
+                                                      t, end, total, stages.versions(llm_windows, parse_block_json)],
+                                             recognize, index=n)
                 singing |= bool(windows)
                 out.extend(tuple(w) for w in windows)
             except Exception as exc:
@@ -307,6 +308,31 @@ def strip_version_suffix(title):
     return t or (title or "").strip()
 
 
+def _local_windows(entries, windows, hits, workdir):
+    """Only skip lyric search for a unique, independently verified performance."""
+    confirmed, pending = [], []
+    for start, end, lines in windows:
+        samples = {lyric_locate.norm(t) for t in lines if len(lyric_locate.norm(t)) >= 6}
+        matches = []
+        if len(samples) >= 3:
+            for hit in hits:
+                words = {lyric_locate.norm(t) for _, t in lyric_locate.lrc_lines(hit.get("lrc") or "")}
+                if samples <= words:
+                    matches.append(hit)
+        if len(matches) == 1 and matches[0].get("catalog_id"):
+            candidate = dict(matches[0], span=(start, end), lines=lines, src="local-window")
+            item, ok = verify_candidate(candidate, entries, workdir)
+            length = matches[0].get("duration")
+            duration_ok = not length or (item.get("orig_duration_s") == length)
+            if (ok and duration_ok and not item.get("needs_review") and item.get("gate4_speech") != "WARN"
+                    and item.get("orig_duration_src") == "netease"
+                    and item["rough_start"] <= start + 30 and item["rough_end"] >= end - 30):
+                confirmed.append(item)
+                continue
+        pending.append((start, end, lines))
+    return confirmed, pending
+
+
 def build_candidates(entries, llm_win, workdir, use_llm=True, cfg=None):
     """把「LLM 摘出的唱词」和「转写提及的曲库歌名」汇成候选歌名列表。
 
@@ -326,10 +352,13 @@ def build_candidates(entries, llm_win, workdir, use_llm=True, cfg=None):
 
     if use_llm:
         cache = stages.StageCache(workdir, SC.log)
+        def search(line, limit):
+            return cache.run("lyric-search", [chunks.digest(line), limit],
+                             lambda: lyric_locate.search_by_lyric(line, limit=limit),
+                             code=("lyric_locate",), accept=bool)
+
         for _st, _en, lines in llm_win:
-            choices = cache.run("lyric-search", [chunks.digest(lines), 3, 8],
-                                lambda: lyric_locate.identify_by_lines(lines),
-                                code=("lyric_locate", "lyrics_fetch"), accept=bool)
+            choices = lyric_locate.identify_by_lines(lines, search=search)
             for c in choices[:3]:
                 add(c["name"], "lyric-search", lines, (_st, _en))
     try:
@@ -515,7 +544,13 @@ def verify_candidate(cand, entries, workdir):
     # · 成片的**歌手名+封面** → 一律用**原唱**（曲库 artist + 裸歌名抓取），
     #   无论演唱的是 Live/音综/翻唱哪一版。
     hint = cand.get("artist") or SC.lookup_library_artist(title)      # 演唱版本自己的 hint（通常为空）
-    lrc, info = fetch_lrc(title, workdir, hint)
+    local = os.path.join(workdir, "_media_cache", "_lrc_%s.json" % lyrics_fetch.cache_key(title))
+    lrc, info = stages.StageCache(workdir, SC.log).run(
+        "candidate-lyrics", [title, hint, lyrics_fetch.FETCH_COVER],
+        lambda: fetch_lrc(title, workdir, hint), code=(fetch_lrc, "lyrics_fetch"),
+        references=lambda v: [local],
+        accept=lambda v: bool(v[0] and v[1].get("netease_duration_ms")
+                              and not v[1].get("warn_lyrics_mismatch")))
     # Catalog duration is a ranking hint only. Never turn it into a verified duration.
     if cand.get("lrc") and not lrc:
         lrc, info = cand["lrc"], {"lyrics_source": "catalog"}
@@ -659,7 +694,10 @@ def verify_candidate(cand, entries, workdir):
     # 原曲官方时长：优先取歌词抓取时的网易云元数据，缺失再单独查一次
     ms = info.get("netease_duration_ms")
     src_dur = "netease"
-    orig = round(ms / 1000.0, 1) if ms else lyric_locate.song_duration(title, hint or "")
+    orig = round(ms / 1000.0, 1) if ms else stages.StageCache(workdir, SC.log).run(
+        "duration", [title, hint, chunks.digest(lrc)],
+        lambda: lyric_locate.song_duration(title, hint or ""), code=("lyric_locate",),
+        accept=lambda value: isinstance(value, (float, int)) and value > 0)
     if not orig and not ms:
         src_dur = "lrclib/guess"
     item["orig_duration_src"] = src_dur
@@ -676,6 +714,10 @@ def verify_candidate(cand, entries, workdir):
                  "rough_start": round(rough_start, 2), "rough_end": round(rough_end, 2),
                  "rough_start_hms": hms(rough_start), "rough_end_hms": hms(rough_end)})
 
+    if (cand.get("catalog_id") and hint and info.get("artist")
+            and not lyrics_fetch.artist_matches(hint, info["artist"])):
+        item["needs_review"] = True
+        item["notes"].append("索引歌手与实际匹配版本不同，请核对同名歌曲")
     assess_duration(item, loc, orig, bool(ms))
     return item, True
 
@@ -880,9 +922,10 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
         SC.log("LLM 分块：演唱窗口 %d 个（singing=%s）" % (len(win), singing))
         for st_, en_, lines in win:
             SC.log("  窗口 %s~%s，摘出 %d 行唱词" % (hms(st_), hms(en_), len(lines)))
-        cands = build_candidates(entries, win, workdir, use_llm=not args.no_llm)
+        hits = [] if args.no_scan else library_fallback(entries, workdir, log=SC.log)
+        ok_items, unresolved = _local_windows(entries, win, hits, workdir)
+        cands = build_candidates(entries, unresolved, workdir, use_llm=not args.no_llm)
         SC.log("候选歌名 %d 个：%s" % (len(cands), "、".join(c["name"] for c in cands[:12]) or "无"))
-        ok_items = []
         for c in cands:
             item, ok = verify_candidate(c, entries, workdir)
             if ok:
@@ -912,11 +955,11 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
         # 代价：每场约 17 分钟（首次；歌词走 _media_cache，第二次起几乎不联网）。
         # --no-scan 仍可显式关闭。
         if not args.no_scan:
-            SC.log("启动曲库全量粗筛兜底（常规候选已通过 %d 首，LLM singing=%s）"
+            SC.log("核验曲库粗筛候选（常规候选已通过 %d 首，LLM singing=%s）"
                    % (len(ok_items), singing))
             known = {lyric_locate.norm(i["title"]) for i in ok_items}
             known_spans = [(i["rough_start"], i["rough_end"]) for i in ok_items]
-            for c in library_fallback(entries, workdir, log=SC.log):
+            for c in hits:
                 # 与已识别歌曲去重：同一首歌的重复版/同曲不同版本不重复出片
                 if not c.get("catalog_id") and lyric_locate.norm(c["name"]) in known:
                     continue
@@ -1033,7 +1076,8 @@ def _deliver_session(args, date, workdir, src, rep, verified_all, review):
                     # fetch_title：实际演唱版本名（如「晚婚 (Live)」）—— 歌词/原曲时长/
                     # DTW 对齐按这版抓；title_guess 保持曲库裸歌名（文件名/统计口径）。
                     "fetch_title": it.get("sung_version") or it["title"],
-                    "artist_hint": it.get("artist_hint"),
+                    "artist_hint": it.get("artist_hint"), "catalog_id": it.get("catalog_id"),
+                    "version": it.get("version"),
                     "artist": it.get("orig_artist") or (it.get("artist_hint") if not it.get("sung_version") else None),        # 原唱歌手（画面标注）
                     "cover_path": it.get("orig_cover_path"),  # 原唱封面（画面标注）
                     "orig_duration_s": it.get("orig_duration_s"),

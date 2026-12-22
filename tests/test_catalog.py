@@ -33,10 +33,50 @@ def test_recall_and_rebuild(tmp_path, line):
 def test_lyric_search_retry(tmp_path, monkeypatch):
     import auto_cut as ac
     calls = []
-    def identify(lines):
-        calls.append(1)
-        return [] if len(calls) == 1 else [{"name": "A"}]
-    monkeypatch.setattr(loc, "identify_by_lines", identify)
+    def search(line, limit):
+        calls.append(line)
+        return [] if len(calls) == 1 else [dict(name="A", artist="B", id=1, bad=False)]
+    monkeypatch.setattr(loc, "search_by_lyric", search)
     for _ in range(3):
-        ac.build_candidates([], [(10, 80, ["a phrase"])], tmp_path)
+        ac.build_candidates([], [(10, 80, ["a phrase", "another phrase"])], tmp_path)
+    assert calls == ["a phrase", "another phrase", "a phrase"]
+
+
+def test_local_search_requires_unique_verified_version(tmp_path, monkeypatch):
+    import auto_cut as ac
+    lines = ["今晚星光落满窗台", "远方传来你的声音", "清晨我们就要出发"]
+    hit = dict(catalog_id="one", lrc="\n".join("[00:01]" + t for t in lines))
+    windows = [(0, 100, lines)]
+    item = dict(rough_start=0, rough_end=100, orig_duration_src="netease")
+    monkeypatch.setattr(ac, "verify_candidate", lambda *args: (item, True))
+    assert ac._local_windows([], windows, [hit], tmp_path) == ([item], [])
+    assert ac._local_windows([], windows, [hit, dict(hit, catalog_id="two")], tmp_path) == ([], windows)
+    assert ac._local_windows([], windows, [dict(hit, duration=150)], tmp_path) == ([], windows)
+    item["needs_review"] = True
+    assert ac._local_windows([], windows, [hit], tmp_path) == ([], windows)
+
+
+def test_recognition_recovery_and_human_edits(tmp_path, monkeypatch):
+    import auto_cut as ac
+    sc = ac.SC
+    srt = tmp_path / "clip.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:03:00,000\nline\n")
+    output = tmp_path / "segments.json"
+    calls = []
+    def model(*args):
+        calls.append(1)
+        return '{"songs":[{"start":2,"end":150,"title_guess":"demo"}]}'
+    monkeypatch.setattr(sc, "call_llm", model)
+    monkeypatch.setattr(sc, "load_song_library", lambda: "demo")
+    def run(name):
+        return sc.detect_songs({"summarize": {"model": name}}, "2026-01-02", str(srt), str(output))
+    run("v1")
+    output.unlink()
+    run("v1")
+    assert len(calls) == 1
+    result = run("v2")
+    assert len(calls) == 2
+    result["songs"][0]["title_guess"] = "human"
+    sc.delivery.atomic_json(output, result)
+    assert run("v3")["songs"][0]["title_guess"] == "human"
     assert len(calls) == 2

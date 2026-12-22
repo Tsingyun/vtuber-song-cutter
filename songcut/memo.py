@@ -61,6 +61,8 @@ def mod_ver(mod):
 def make_key(mod, parts):
     """→ 字符串 key（parts 里的浮点请先格式化成固定小数位）。"""
     raw = "|".join([mod_ver(mod)] + [str(x) for x in parts])
+    if os.getenv("SONGCUT_MODEL_REV"):
+        raw += "|" + os.environ["SONGCUT_MODEL_REV"]
     return hashlib.md5(raw.encode("utf-8")).hexdigest()[:24]
 
 
