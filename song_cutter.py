@@ -43,7 +43,7 @@ from pathlib import Path
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
-from songcut import chunks, delivery, memo
+from songcut import chunks, delivery, memo, stages
 from songcut import config as CFG                     # noqa: E402  集中配置（config.json）
 from songcut import lyrics_fetch                      # noqa: E402  歌词/封面自动匹配
 from songcut import lyric_align                       # noqa: E402  歌词时间轴对齐
@@ -1054,27 +1054,16 @@ def _prune_empty_tmp_dir(workdir, date):
         pass
 
 
-def _live_track(src, cs, ce, workdir, title=""):
+def _live_track(src, cs, ce, workdir, title="", key=None):
     """面部视觉中心轨迹（双眼中点）。缓存命中即复用，缺失才跑跟踪。
 
     跟踪是纯 CPU（NVDEC 解码 + OpenCV 掩膜），一首 5 分钟的歌约 1340 个采样帧，
     重复跑一遍要一分多钟，所以按「源文件 + 切点 + 片长」做键缓存到 _media_cache/。
     失败返回 None —— 渲染器会退回「画面中心」，绝不因此中断出片。
     """
-    import hashlib
-    key = "%s_%s" % (sanitize(title or "track")[:24],
-                     hashlib.md5(("%s|%.2f|%.2f" % (os.path.abspath(src), cs, ce))
-                                 .encode("utf-8")).hexdigest()[:10])
+    key = key or chunks.digest([stages.fingerprint(src), cs, ce])
     out = os.path.join(workdir, "_media_cache", "_track_%s.json" % key)
-    if os.path.exists(out) and os.path.getsize(out) > 256:
-        try:
-            with io.open(out, "r", encoding="utf-8") as f:
-                d = json.load(f)
-            if d.get("frames"):
-                log("  面部轨迹：复用缓存 %d 点（%s）" % (len(d["frames"]), os.path.basename(out)))
-                return out
-        except (OSError, ValueError):
-            pass
+    os.makedirs(os.path.dirname(out), exist_ok=True)
     if not os.path.exists(_FACE_TRACK):
         log("  ⚠ 找不到面部跟踪脚本，画面退回居中裁切：%s" % _FACE_TRACK)
         return None
@@ -1645,26 +1634,7 @@ def assert_src_covers(ffprobe_path, src, ce, tag="源文件"):
     return dur, dur - ce
 
 
-def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_entries=None,
-                scheme_override=None):
-    """切入点检测 → 波形精修 → 原曲分析（尾部切点/时间轴） → MP3 → 歌词/封面
-    → 播放器渲染 → 混流。检测与同步各环节失败均自动降级，不影响正常产出。"""
-    base = out_basename(date, sanitize(disp))   # 【演唱者】歌名【YYYYMMDD歌切】
-    out_mp4 = os.path.join(out_dir, base + ".mp4")
-    out_mp3 = os.path.join(out_dir, base + ".mp3")
-    scratch = os.path.dirname(out_dir)
-    onset_abs = None
-    # segments.audio_source：外部预拼接音轨（如現場断歌后人工对齐拼好的 MP3）。
-    # 存在且可读时，第 3 步直接转它出 out_mp3，跳过从源视频切音轨；
-    # 歌词/时间轴仍按 out_mp3 走完整对齐链（CTC/DTW 会以拼接后的实际音轨为准）。
-    _audio_src = (seg.get("audio_source") or "").strip()
-    if _audio_src and not os.path.isabs(_audio_src):
-        _audio_src = os.path.join(workdir, _audio_src)
-    if _audio_src and not os.path.exists(_audio_src):
-        raise FileNotFoundError(_audio_src)
-    if _audio_src:
-        log("  外部音轨: %s（跳过源切音轨）" % _audio_src)
-
+def _rough_cut(ffmpeg, src, seg, scratch):
     # 1. 切点：优先人工核定（seg.cut_start_abs/cut_end_abs，诊断/复核后手工锁定），
     #    否则波形精修（切点以音频波形为准：伴奏起点 / 尾音静音果断切分）。
     #    BGM 不停的实况里自动终点会把歌后闲聊吞进来（泡泡实例 +20s），此时人工核定。
@@ -1701,352 +1671,10 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         else:
             log("  切入点检测: 不可用（%s）→ 维持波形精修切点" % det.get("reason", "?"))
 
-    # 2. 歌词 + 封面自动匹配（封面：网易云专辑图；歌名识别不受影响）
-    #    artist_hint：曲库里的原唱歌手，用于让搜索结果对准正确版本。
-    #    ref_text：本片段的演唱转写，用于「歌词正文 vs 实际唱了什么」字面比对——
-    #              同名不同歌的错版本（如《泡泡》牛佳钰版 vs 娃娃版）一测即出。
-    #
-    #    ⚠ 演唱版本 vs 原唱标注（用户 2026-10-09 定稿）：fetch_title 是实际演唱
-    #    版本名（如「晚婚 (Live)」），歌词/原曲时长/DTW 对齐按它抓 —— 换成原唱版
-    #    会导致前奏时长不符（江蕙版《晚婚》前奏 ~59s 套进切点 → 前 59s 全说话）、
-    #    Live 改词句丢对齐。歌手名/封面由 segments 的 artist/cover_path 显式
-    #    注入原唱（auto_cut 从曲库取），与演唱版本解耦。
-    fetch_name = (seg.get("fetch_title") or seg["title_guess"] or "").strip()
-    # segments.artist_hint：显式指定「抓哪一版歌词/时长」的歌手提示，优先于曲库原唱。
-    # 用途：实唱是改编版（如《唯一》唱邓紫棋改编、画面仍标原唱告五人）。
-    # 只影响歌词/时长抓取；画面原唱名 artist 与封面 cover_path 仍由 segments 显式指定。
-    _hint = (seg.get("artist_hint") or "").strip() or lookup_library_artist(fetch_name)
-    ref_text = ""
-    # ⚠ audio_source 时 cs/ce 是**外部音轨**的时间轴，和 SRT（源视频绝对时间）不是同一个
-    #   坐标系。拿 cs/ce 去切转写会取到完全无关的一段 → 字面重合率跌到 3%，把正确缓存
-    #   判成「同名不同歌」重抓并覆盖（2026-11-20《给我一个理由忘记》实测）。取词一律用
-    #   seg 的 start/end（源视频里的真实演唱位置）。
-    _rt_a, _rt_b = (seg["start"], seg["end"]) if _audio_src else (cs, ce)
-    if srt_entries:
-        ref_text = "\n".join(t for (a, b, t) in srt_entries if _rt_a - 2 <= a <= _rt_b + 2)
-    lrc, cover_path, linfo = lyrics_fetch.fetch_lyrics_and_cover(
-        fetch_name, artist_hint=_hint, dur=ce - cs, ref_text=ref_text,
-        cache_dir=os.path.join(workdir, "_media_cache"),
-        # 封面归属必须用**原唱**（artist），不能用 artist_hint（那只是歌词版本）：
-        # 《唯一》hint=邓紫棋 曾把封面换成 G.E.M. 版，违反「画面标原唱」铁律。
-        cover_artist=(seg.get("artist") or "").strip())
-    # 原唱封面显式覆盖（segments.cover_path，auto_cut 按曲库原唱抓取；缺失则回退抓取结果）
-    _orig_cov = (seg.get("cover_path") or "").strip() if isinstance(seg.get("cover_path"), str) else seg.get("cover_path")
-    if _orig_cov and not os.path.isfile(_orig_cov):
-        raise FileNotFoundError(_orig_cov)
-    if _orig_cov:
-        cover_path = _orig_cov
-        linfo["cover_source"] = "原唱封面(曲库:%s)" % (seg.get("artist") or "?")
-    if _hint:
-        log("  曲库歌手提示: %s" % _hint)
-    # segments 可显式指定原曲官方时长（秒）——G3 闸门与 manifest.orig_duration_s 都以它为先。
-    # ⚠ 2026-10-19 修：G3 的报错文案一直写着「请联网核实后写入 segments 的
-    #   orig_duration_s」，但代码只读 linfo（缓存/歌词站），补了 segments 仍被同一句拦住。
-    #   真实案例《雪の轍》：缓存给的是 274.0s 原版，而她放的是 203.2s 高田詩緒 Remix，
-    #   若按缓存值出片，QC D01 会算成 193.1/274.0=0.70 判 BLOCK。
-    #   这里统一归一化进 linfo，让下游（闸门/清单/日志）只有一个口径。
-    _seg_orig = seg.get("orig_duration_s")
-    try:
-        _seg_orig = float(_seg_orig) if _seg_orig else None
-    except (TypeError, ValueError):
-        _seg_orig = None
-    if _seg_orig:
-        _od_old = linfo.get("netease_duration_ms")
-        linfo["netease_duration_ms"] = int(round(_seg_orig * 1000))
-        if _od_old and abs(_od_old / 1000.0 - _seg_orig) > 1.5:
-            log("  ⚠ 原曲时长以 segments 为准：%.1fs（歌词站/缓存给的是 %.1fs）"
-                % (_seg_orig, _od_old / 1000.0))
-    src_lrc = lrc or ""          # 抓取原文快照：QC 用它做「逐字一致」比对（拦截漏行/翻唱版）
-    # segs.lrc_drop_lines：实况「删减版」时，官方歌词末尾若干行实际上没被唱到。
-    # ⚠ 不是「漏行」豁免开关 —— 必须先用 ASR 证明确实没有人声（2026-10-10《昨日青空》
-    #   实测：官方 44 行，实况只唱 41 行；末 3 行落点 7836~7866 本场 SenseVoice 0 字 +
-    #   上游 SRT 7810~7869 无条目 + 波形淡出到数字零，三重证据）。
-    # ⚠⚠ 必须**同时剔除「渲染用歌词轴 lrc」与「QC 参考文本 src_lrc」**：
-    #   2026-10-13《恋爱困难少女》实测，原实现只剔 src_lrc（QC 参考）→ 未唱的 8 行
-    #   （L52 歌中台词「你先吃我突然有个会要开」+ L53~L59 制作人员 credits）照样进
-    #   CTC 对齐、照样渲染进成片 → QC L02 报「源 51 行 / 成片 59 行，多 8 行」BLOCK，
-    #   且 L05 尾部 8 行全部 0.0s（CTC 把匹配不上的行压成零时长）。
-    # ⚠⚠ 行号口径 = **非空行**序号（与 segments 里行号的推导方式一致）。
-    #   2026-10-13《屑屑》实测：源歌词含空行（#22/#54），按「原始行号」剔 [53,54,55]
-    #   会把真唱末句「有一段旋律 在我没洗的脑袋循环」+「音乐制作」误剔、却留下
-    #   「贝斯/混音」两条 credits —— 空行使两种编号错位，剔错后成片末句字幕整句消失。
-    _drop = seg.get("lrc_drop_lines") or []
-    if _drop and lrc:
-        _set = {int(x) for x in _drop}
-        _ls = lrc.splitlines()
-        _ne = 0
-        _keep, _dropped = [], []
-        for _l in _ls:
-            if _l.strip():
-                _ne += 1
-                if _ne in _set:
-                    _dropped.append(_l)
-                    continue
-            _keep.append(_l)
-        if _dropped:
-            log("  歌词剔除: 实况未唱的 %d 行（原文 %d → %d 行，非空行号 %s）"
-                % (len(_dropped), len(_ls), len(_keep), sorted(_set)))
-            for _l in _dropped:
-                log("    - %s" % _l)
-            lrc = "\n".join(_keep)
-            src_lrc = lrc          # QC 参考文本与渲染轴保持一致，否则 L02 必然报「多 N 行」
-        else:
-            log("  ⚠ 歌词剔除: 行号 %s 未命中任何非空行，未剔除任何内容" % sorted(_set))
-    # ⚠ note 会显示在主画面底部（给观众看的文案），不是技术备注位。
-    #   超长会被播放器缩到 9px + 省略号，虽不再溢出画面，但一整行术语压在画面底部观感很差。
-    #   技术细节写 note_technical（不上屏）。这里硬拦，避免整片渲完才发现。
-    _note = (seg.get("note") or "").strip()
-    if len(_note) > NOTE_MAX_CHARS:
-        log("  ⚠ 歌曲注释 %d 字，超过 %d 字上限（画面底部只放得下一句短句）→ 已忽略 note，"
-            "技术细节请写 note_technical" % (len(_note), NOTE_MAX_CHARS))
-        log("    被忽略的内容：%s…" % _note[:60])
-        seg["note"] = ""
-        seg["note_rejected"] = _note
-    elif _note:
-        log("  歌曲注释（%d 字，上屏）：%s" % (len(_note), _note))
-    #⚠ 取原唱要**优先 segments 的显式标注**：歌词站的 artist 字段常误配翻唱者
-    #   （2026-10-08实测《反方向的钟》LRCLIB 返回「乐乐仔」，原唱应为周杰伦）。
-    #   下方 meta 用的也是同一个值，这里必须同步，否则日志会打印出
-    #   与画面不同的原唱名，误导排查（画面其实是对的）。
-    artist = (seg.get("artist") or linfo.get("artist") or "").strip()
-    tags = seg.get("tags") or "翻唱, 现场版"
-    # 歌词完整性：末行时间戳 / 本片段时长的覆盖率。低于 80% 基本可断定尾部歌词掉了
-    # （重复副歌、outro 是重灾区），显式告警以便人工复核，避免默默渲染残缺歌词。
-    _cov = linfo.get("lyrics_coverage")
-    log("  歌词: %s（%d 行）| 原唱: %s%s | 封面: %s" % (
-        linfo.get("lyrics_source"), len((lrc or "").splitlines()),
-        artist or "未知",
-        "（歌词站标 %s，已用segments 标注纠正）" % linfo["artist"]
-        if seg.get("artist") and linfo.get("artist")
-        and seg["artist"] != linfo["artist"] else "",
-        linfo.get("cover_source")))
-    if lrc and _cov is not None and (ce - cs) > 1:
-        _flag = " ⚠ 疑似残缺，请复核是否漏 outro/重复副歌" if _cov < 0.80 else ""
-        log("  歌词完整性: 末行 %.1fs / 片段 %.1fs = %.0f%%%s" % (
-            linfo.get("lyrics_tail_sec", 0.0), ce - cs, _cov * 100, _flag))
-    if linfo.get("warn_t2s"):
-        log("  ⚠ %s" % linfo["warn_t2s"])
-    if linfo.get("warn_lyrics_mismatch"):
-        log("  ⚠⚠ 歌词版本存疑：%s" % linfo["warn_lyrics_mismatch"])
-    elif ref_text and linfo.get("lyrics_overlap") is not None:
-        log("  歌词一致性: 与演唱内容字面重合 %.0f%%（OK）"
-            % (linfo["lyrics_overlap"] * 100))
+    return cs, ce, onset_abs, ref
 
-    # 2.2 音乐边界精修（2026-10-10）：用**录播音频自身**的伴奏起点/终点覆盖切点。
-    #     旧链路 detect_entry 找的是「能量回升」，而说话也是能量、前奏却是轻声
-    #     （实测前奏比说话低 11dB）→ 系统性「切掉前奏 / 包进说话」。实测事故：
-    #     昨日青空前奏 26s 被切掉 23s；晚婚片头塞进 7s 说话。详见 music_bounds。
-    #     人工核定切点（cut_start_abs/cut_end_abs）时跳过，尊重人工。
-    if _ex_s is None or _ex_e is None:
-        try:
-            from songcut import music_bounds as MB
-            _tf, _tl = lyric_time_span(srt_entries or [], src_lrc,
-                                       min(cs, seg["start"]) - 5.0, ce + 5.0)
-            if _tf is not None and _tl is not None and _tl > _tf:
-                log("  歌词锚点: 首句 %.2f（%s） 末句尾 %.2f（%s）"
-                    % (_tf, sec_to_hms(_tf), _tl, sec_to_hms(_tl)))
-                _ph = MB.profile(ffmpeg, src, _tf - 52.0, _tf + 8.0,
-                                 tmp_dir=os.path.join(scratch, "_tmp"))
-                _nh, _hn = MB.find_head(_ph, _tf)
-                # 2.2.1 「假切入」剔除（2026-10-10）：find_head 按设计取窗口内**最早**的
-                #       合格音乐帧（为的是救回被说话打断的连续前奏），而「先放一小段伴奏 /
-                #       先试唱一句，再重新开始」与真前奏在音频特征上**同源**（都低平坦度 +
-                #       有节拍，score 都过阈值）→ 必然切进伪起点。实测：昨日青空 7575.02
-                #       （吞进 7580~7588 的说话 + 两段静音）、晚婚 6877.25（吞进试唱与
-                #       说话，片头多 30s 闲聊）。两例唯一稳定共性是「真起点前有一段
-                #       ≤ −55dB 的深静音谷」，且该谷紧邻 detect_entry 的回升点 → 取谷后起点。
-                if _nh is not None:
-                    _n2, _vn = MB.head_after_valley(
-                        ffmpeg, src, _nh, onset_abs, _tf,
-                        tmp_dir=os.path.join(scratch, "_tmp"))
-                    if _n2 is not None:
-                        log("  音乐边界·头: 假切入剔除 %.2f → %.2f（%s）"
-                            % (_nh, _n2, _vn))
-                        _nh, _hn = _n2, _vn
-                elif onset_abs is not None and cs < onset_abs - 1.0:
-                    # 2.2.2 find_head **失败**时的兜底（2026-10-13 新增）。
-                    #   find_head 在「首句歌词之前存在长段人声+伴奏」时必然返回 None
-                    #   （人声压过 beat → 帧判 non-music → g_non > MAX_GAP_NONMUSIC），
-                    #   旧实现此分支整段跳过 → 保留**波形精修**切点。而波形精修是能量
-                    #   启发式，其自身日志会打「未找到覆盖块，取粗起点前最后活动沿」——
-                    #   那个「最后活动沿」可能正是起唱前的说话尾音（实测 2026-10-13
-                    #   《刻在我心底的名字》：精修点 5241.55 落在她说「嗯」的 5242~5244
-                    #   里，而成片 A04 因此报片头 12.5s 静音）。
-                    #   此时管线**已经**算出正确值：`切入点检测` 的 onset（
-                    #   实测 5252.430，静音谷 5248.61~5252.60），它是紧邻硬静音谷的
-                    #   伴奏回升点 → 直接对 onset 再跑一次 head_after_valley 取谷后起点。
-                    #   判据与 2.2.1 完全一致（≤ −55dB 深谷 + 紧邻 onset），只是把
-                    #   「候选」换成波形精修点，不再依赖 find_head 的产出。
-                    _n2, _vn = MB.head_after_valley(
-                        ffmpeg, src, cs, onset_abs, _tf,
-                        tmp_dir=os.path.join(scratch, "_tmp"))
-                    if _n2 is not None:
-                        log("  音乐边界·头: find_head 未检出 → 切入点静音谷兜底 "
-                            "%.2f → %.2f（%s）" % (cs, _n2, _vn))
-                        _nh, _hn = _n2, _vn
-                    else:
-                        log("  音乐边界·头: find_head 未检出，且切入点静音谷兜底不适用"
-                            "（%s）→ 维持 %.2f" % (_vn, cs))
-                if _nh is not None and abs(_nh - cs) > 0.5:
-                    log("  音乐边界·头: %.2f → %.2f（%s，原切点 %+.2fs）"
-                        % (cs, _nh, _hn, _nh - cs))
-                    cs = _nh
-                else:
-                    log("  音乐边界·头: 维持 %.2f（%s）"
-                        % (cs, _hn or "未检出，与现切点一致"))
-                # 尾部特征窗：末句往前 14s 到往后 150s。为什么不是 62s（2026-10-13）：
-                #   末句歌词与她「实际唱完」之间可以隔很久（末段副歌重复 / 加唱 / 长尾奏），
-                #   2026-10-13《刻在我心底的名字》末句尾 5491.75、唱到 5558、伴奏 5567 才停
-                #   → 62s 窗刚够不到静音边界，find_tail 只能拿「最后一个像音乐的帧」交差，
-                #   把 78.8s 真演唱切掉。窗口放到 150s 后静音边界（5567.25）落在窗内。
-                _pt = MB.profile(ffmpeg, src, _tl - 14.0, _tl + 150.0,
-                                 tmp_dir=os.path.join(scratch, "_tmp"))
-                _nt, _tn = MB.find_tail(_pt, _tl, fwd=144.0,
-                                        ffmpeg=ffmpeg, src=src,
-                                        tmp_dir=os.path.join(scratch, "_tmp"))
-                if _nt is not None and abs(_nt - ce) > 0.5:
-                    log("  音乐边界·尾: %.2f → %.2f（%s，原切点 %+.2fs）"
-                        % (ce, _nt, _tn, _nt - ce))
-                    ce = _nt
-                else:
-                    log("  音乐边界·尾: 维持 %.2f（%s）"
-                        % (ce, _tn or "未检出，与现切点一致"))
-            else:
-                log("  音乐边界: 歌词锚点不足（首句=%s 末句=%s）→ 维持波形精修切点"
-                    % (_tf, _tl))
-        except Exception as _e:
-            log("  音乐边界: 跳过（%s）" % (str(_e) or repr(_e))[:120])
 
-    # 2.45 前奏起点（原曲对齐 · 权威判定）2026-11-29 —— RULES §173
-    #   旧链路全靠能量/音乐帧启发式（find_head 取最早合格音乐帧、head_after_valley
-    #   取深静音谷后沿、wave_refine 取活动沿），在三种情形**必然**错位：
-    #     ① 先说几句话再放伴奏 → 说话被当前奏，切早（11/28 实测早 16.92s）
-    #     ② 先试唱一句再重新开始 → 伪起点，切早（昨日青空 / 晚婚）
-    #     ③ 几乎无前奏直接开唱   → 切点被推到第一句人声，连前奏带第一句一起丢
-    #        （11/28《さよならミッドナイト》实测丢 7s，成片从第二句唱起）
-    #   根因是这些判据都在问「这段能量像不像音乐」，而正确答案只取决于
-    #   「这段等于原曲的第几秒」。伴奏就是原曲文件本身（同源），所以这是纯
-    #   对齐问题 —— 开源界（audalign 音频指纹 / librosa chroma 互相关 / DTW）
-    #   的标准做法。测出偏移即**覆盖**上面全部启发式结果。
-    _ref_info = None
-    _intro = None
-    try:
-        _ref_info = timeline_sync.match_ref(fetch_name, linfo.get("artist") or artist,
-                                            workdir, log=log)
-        if _ex_s is not None:
-            # 人工核定切点（RULES 铁律）：清唱/无伴奏片的原曲对齐必然跑飞，
-            # 前奏对齐在这里只负责给 2.5 提供参考曲，绝不能覆盖 cs。
-            log("  前奏起点: 人工核定切点 %.2f → 跳过原曲对齐覆盖" % cs)
-        elif _ref_info.get("ok"):
-            _intro = intro_start.detect(ffmpeg, src, _ref_info["ref"], cs, log=log)
-            if _intro.get("ok"):
-                log("  前奏起点: %.3f（原曲对齐 移调%+d 峰值%.2f 残差中位%.3fs "
-                    "起音+%.0fdB 谷%.3f）→ 切点 %.2f → %.2f"
-                    % (_intro["intro_abs"], _intro["rot"], _intro["score"],
-                       _intro.get("residual_med") or 0.0, _intro.get("rise_db") or 0.0,
-                       _intro.get("valley") or 0.0, cs, _intro["cut_start"]))
-                cs = _intro["cut_start"]
-                onset_abs = _intro["intro_abs"]
-            else:
-                log("  前奏起点: 原曲对齐不可用（%s）→ 沿用启发式切点 %.2f"
-                    % ("；".join(_intro.get("notes") or ["?"]), cs))
-        else:
-            log("  前奏起点: 无参考原曲（%s）→ 沿用启发式切点 %.2f"
-                % (_ref_info.get("reason", "?"), cs))
-    except Exception as _e:
-        log("  前奏起点: 跳过（%s）" % (str(_e) or repr(_e))[:120])
-
-    # 2.48 正式演唱切入点 v3（2026-12-13）—— RULES §213
-    #   上面 1.5 / 2.2 / 2.45 三步问的都是同一类问题：「这段音频像不像音乐」。
-    #   而「先放一遍/两遍试听，再从头正式唱」里，试听与正片是**同一份伴奏文件**：
-    #   编曲、chroma、甚至指纹完全一致 —— 任何音乐性判据在这类场次上必然失效
-    #   （实测 12/13《Kiss Me》试听 3 次、《修羅場》2 次，《シュガー》直接把
-    #   试听切进了成片）。v3 换了一个问题：**哪一次伴奏能在时间上接住后面那段
-    #   持续演唱**（时长判据 + 「按停/重放」取代判据，见 entry_detector_v3）。
-    #   它只产出建议；采不采纳由 ENTRY_DETECTOR_VERSION 决定，人工核定永远最高优先。
-    _e3, _e3_ver = None, ENTRY3.version()
-    if _e3_ver != "legacy":
-        if _ex_s is not None:
-            log("  切入点 v3: 人工核定 %.2f 优先 → 跳过自动检测" % cs)
-        else:
-            try:
-                _od3 = linfo.get("netease_duration_ms")
-                _od3 = (float(_od3) / 1000.0) if _od3 else seg.get("orig_duration_s")
-                _e3 = ENTRY3.detect(
-                    ffmpeg, src, seg["start"], seg["end"],
-                    lrc_text=(src_lrc or lrc or ""),
-                    srt_entries=srt_entries or [],
-                    official_dur=(float(_od3) if _od3 else None),
-                    json_path=os.path.join(out_dir, base + ".entry_v3.json"),
-                    timeline_out=os.path.join(out_dir, base + ".entry_v3.txt"),
-                    log=log)
-            except Exception as _e:
-                log("  切入点 v3: 异常跳过（%s）→ 沿用 %.2f"
-                    % ((str(_e) or repr(_e))[:120], cs))
-                _e3 = None
-            if _e3 and _e3.get("ok"):
-                _new3 = float(_e3["cut_start"])
-                _d3 = _new3 - cs
-                if _e3_ver == "compare":
-                    # compare：只报差异，**不动切点**（新旧必须用同一原始音频与时间范围）
-                    log("  切入点 v3（compare·不改切点）: legacy %.2f / v3 %.2f → "
-                        "差 %+.2fs；置信度 %.2f/%s（%s）"
-                        % (cs, _new3, _d3, _e3["confidence"], _e3["level"],
-                           base + ".entry_v3.txt"))
-                elif abs(_d3) >= 0.02:
-                    log("  切入点 v3: 采信 %.2f → %.2f（%+.2fs，置信度 %.2f/%s）%s"
-                        % (cs, _new3, _d3, _e3["confidence"], _e3["level"],
-                           "  ⚠ 需人工复核" if _e3.get("need_review") else ""))
-                    cs = _new3
-                    # 轴口径（§210）：歌词/人声锚点都是**绝对时刻**，只有切点边界变，
-                    # 所以把 _intro 的 cut_start 同步换掉 —— 轴随切点整体平移。
-                    if _intro:
-                        _intro["cut_start"] = cs
-                else:
-                    log("  切入点 v3: 与现切点一致（%.2f，差 %+.3fs）" % (cs, _d3))
-                for _n3 in (_e3.get("notes") or []):
-                    log("  切入点 v3 · %s" % _n3)
-            elif _e3:
-                log("  切入点 v3: 未采纳（%s）→ 沿用启发式 %.2f"
-                    % ((_e3.get("reason") or "检测失败")[:120], cs))
-
-    if _e3_ver != "compare" and _e3 and _e3.get("need_review") and _ex_s is None:
-        raise PreRenderGateError("切入点需人工复核：" + str(_e3.get("reason")))
-    # 2.5 原曲分析（默认执行）：全曲 DTW 速度比 + 局部互相关校正锚点。
-    #     产出 ①精确伴奏结束点（尾部切点 = 乐句结束 + 余韵）②歌词时间轴。
-    #     ⚠ 用 fetch_name + 抓取到的演唱版歌手下载原曲 —— 她唱的是哪版就对齐哪版；
-    #       传原唱歌手会把原唱版伴奏下载来 DTW（编曲不同 → slope 跑飞 → 降级）。
-    sync = timeline_sync.analyze(fetch_name, linfo.get("artist") or artist,
-                                 ffmpeg, src, onset_abs, cs, ce, lrc or "",
-                                 workdir, ref_info=_ref_info, log=log, tmp_dir=scratch)
-    if sync.get("ok"):
-        corr = ("，互相关校正 %+.3fs" % -sync["med"]) if sync.get("corrected") else ""
-        log("  原曲分析: slope=%.5f 残差RMS=%.3fs%s，锚点=%.3f" % (
-            sync["slope"], sync.get("rms", 0.0), corr, sync["onset_abs"]))
-        new_ce = round(sync["song_end_abs"] + timeline_sync.TAIL_KEEP, 3)
-        if _ex_e is not None:
-            log("  尾部切点: 人工核定 %.2f（原曲结束点 %.2f 不采用）" % (ce, new_ce))
-        elif not _audio_src and cs + MIN_SEC <= new_ce < ce - 0.5:
-            _first, _last = lyric_time_span(srt_entries or [], src_lrc, cs, ce + 5)
-            if _last and _last > new_ce + 1.5:
-                raise PreRenderGateError("参考结束点会截断现场演唱，需复核加唱段")
-            log("  尾部切点: %.2f → %.2f（伴奏结束 + %.1fs 余韵）" % (
-                ce, new_ce, timeline_sync.TAIL_KEEP))
-            ce = new_ce
-        elif _audio_src:
-            log("  尾部切点: 外部音轨接管，维持 %.2f（音轨时长另算）" % ce)
-        else:
-            log("  尾部切点: 维持波形精修 %.2f（原曲结束点不在合理区间）" % ce)
-    else:
-        log("  原曲分析: 不可用（%s）→ 尾部/时间轴走降级链" % sync.get("reason", "?"))
-    dur = ce - cs
-
-    # 2.7 落盘校验：源还在录制时，读取越过真实尾部会「静默截断 / 空文件」(rc=0)
-    _sdur, _smargin = assert_src_covers(ffprobe, src, ce)
-    if _smargin is not None and _smargin < LIVE_TAIL_MARGIN:
-        log("  ⚠ 源文件疑似仍在录制：总长 %.1fs，切点距文件尾仅 %.1fs（<%.0fs）"
-            % (_sdur, _smargin, LIVE_TAIL_MARGIN))
-
+def _prepare_audio(ffmpeg, ffprobe, src, seg, cs, dur, _audio_src, out_mp3):
     # 3. 提取 MP3（192k，尾部 1.2s 淡出防硬切/爆音）
     if _audio_src:
         _adur = 0.0
@@ -2121,14 +1749,10 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     if head_pad > 0:
         log("  片头补静音 %.2fs（原前导静音不足 %.1fs）" % (head_pad, HEAD_SIL_MIN))
 
-    # 3.5 歌词时间轴——四级策略：
-    #   A) 精确同步（默认）：原曲锚点 + DTW 速度比（误差 0.1s 级）；
-    #   B) CTC 强制对齐：SenseVoice 词级时间戳 + 人声乐句融合（实测 MAE 0.002s，
-    #      不依赖原曲；原曲 DTW 失效/无参考时首选）；
-    #   C) ASR 对齐（降级）：FunASR 演唱行配对 + 聚类常数偏移；
-    #   D) 原始时间轴（兜底）。
-    tl_src = "raw"
-    tl_offset = None          # ASR 对齐推出的「原曲起点 − 切点」，用于切点自检
+    return dur, head_pad
+
+
+def _override_path(workdir, seg, disp):
     # 自动取手工轴（2026-12-09）：一批歌各带自己的权威轴时，--lrc-override 只能给
     # 一个文件。SONGCUT_AUTO_OV=1 且未显式给 override 时，逐首查
     # `segments/ov_<歌名>.lrc`（项目约定的权威轴位置），命中就用该首自己的。
@@ -2146,6 +1770,19 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
                 _ov_path = _p
                 log("  歌词时间轴: 自动取手工轴 %s（SONGCUT_AUTO_OV=1）" % _p)
                 break
+    return _ov_path
+
+
+def _align_axis(ffmpeg, src, srt_entries, out_mp3, cs, ce, head_pad, workdir,
+                date, base, lrc, src_lrc, sync, _intro, _ref_info, _ov_path):
+    # 3.5 歌词时间轴——四级策略：
+    #   A) 精确同步（默认）：原曲锚点 + DTW 速度比（误差 0.1s 级）；
+    #   B) CTC 强制对齐：SenseVoice 词级时间戳 + 人声乐句融合（实测 MAE 0.002s，
+    #      不依赖原曲；原曲 DTW 失效/无参考时首选）；
+    #   C) ASR 对齐（降级）：FunASR 演唱行配对 + 聚类常数偏移；
+    #   D) 原始时间轴（兜底）。
+    tl_src = "raw"
+    tl_offset = None          # ASR 对齐推出的「原曲起点 − 切点」，用于切点自检
     if _ov_path and os.path.exists(_ov_path):
         # ⚠ 自噬保护（2026-11-28 实测踩到）：override 文件如果是**本片的歌词快照**
         # （cuts/<成片名>.lrc），那它每跑一次都会被 head_pad 再平移一遍 ——
@@ -2308,6 +1945,469 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
                 log("  ⚠ 时间轴有 %.1fs 短行，分段对齐未能改善（%s）"
                     % (_dmin, _pinfo.get("summary", "?")))
 
+    return lrc, src_lrc, tl_src, tl_offset
+
+
+def _performance_bounds(ffmpeg, src, seg, scratch, srt_entries, out_dir, base,
+                        cs, ce, onset_abs, src_lrc, lrc, linfo, _ref_info):
+    _ex_s, _ex_e = seg.get("cut_start_abs"), seg.get("cut_end_abs")
+    reliable = True
+    # 2.2 音乐边界精修（2026-10-10）：用**录播音频自身**的伴奏起点/终点覆盖切点。
+    #     旧链路 detect_entry 找的是「能量回升」，而说话也是能量、前奏却是轻声
+    #     （实测前奏比说话低 11dB）→ 系统性「切掉前奏 / 包进说话」。实测事故：
+    #     昨日青空前奏 26s 被切掉 23s；晚婚片头塞进 7s 说话。详见 music_bounds。
+    #     人工核定切点（cut_start_abs/cut_end_abs）时跳过，尊重人工。
+    if _ex_s is None or _ex_e is None:
+        try:
+            from songcut import music_bounds as MB
+            _tf, _tl = lyric_time_span(srt_entries or [], src_lrc,
+                                       min(cs, seg["start"]) - 5.0, ce + 5.0)
+            if _tf is not None and _tl is not None and _tl > _tf:
+                log("  歌词锚点: 首句 %.2f（%s） 末句尾 %.2f（%s）"
+                    % (_tf, sec_to_hms(_tf), _tl, sec_to_hms(_tl)))
+                _ph = MB.profile(ffmpeg, src, _tf - 52.0, _tf + 8.0,
+                                 tmp_dir=os.path.join(scratch, "_tmp"))
+                _nh, _hn = MB.find_head(_ph, _tf)
+                # 2.2.1 「假切入」剔除（2026-10-10）：find_head 按设计取窗口内**最早**的
+                #       合格音乐帧（为的是救回被说话打断的连续前奏），而「先放一小段伴奏 /
+                #       先试唱一句，再重新开始」与真前奏在音频特征上**同源**（都低平坦度 +
+                #       有节拍，score 都过阈值）→ 必然切进伪起点。实测：昨日青空 7575.02
+                #       （吞进 7580~7588 的说话 + 两段静音）、晚婚 6877.25（吞进试唱与
+                #       说话，片头多 30s 闲聊）。两例唯一稳定共性是「真起点前有一段
+                #       ≤ −55dB 的深静音谷」，且该谷紧邻 detect_entry 的回升点 → 取谷后起点。
+                if _nh is not None:
+                    _n2, _vn = MB.head_after_valley(
+                        ffmpeg, src, _nh, onset_abs, _tf,
+                        tmp_dir=os.path.join(scratch, "_tmp"))
+                    if _n2 is not None:
+                        log("  音乐边界·头: 假切入剔除 %.2f → %.2f（%s）"
+                            % (_nh, _n2, _vn))
+                        _nh, _hn = _n2, _vn
+                elif onset_abs is not None and cs < onset_abs - 1.0:
+                    # 2.2.2 find_head **失败**时的兜底（2026-10-13 新增）。
+                    #   find_head 在「首句歌词之前存在长段人声+伴奏」时必然返回 None
+                    #   （人声压过 beat → 帧判 non-music → g_non > MAX_GAP_NONMUSIC），
+                    #   旧实现此分支整段跳过 → 保留**波形精修**切点。而波形精修是能量
+                    #   启发式，其自身日志会打「未找到覆盖块，取粗起点前最后活动沿」——
+                    #   那个「最后活动沿」可能正是起唱前的说话尾音（实测 2026-10-13
+                    #   《刻在我心底的名字》：精修点 5241.55 落在她说「嗯」的 5242~5244
+                    #   里，而成片 A04 因此报片头 12.5s 静音）。
+                    #   此时管线**已经**算出正确值：`切入点检测` 的 onset（
+                    #   实测 5252.430，静音谷 5248.61~5252.60），它是紧邻硬静音谷的
+                    #   伴奏回升点 → 直接对 onset 再跑一次 head_after_valley 取谷后起点。
+                    #   判据与 2.2.1 完全一致（≤ −55dB 深谷 + 紧邻 onset），只是把
+                    #   「候选」换成波形精修点，不再依赖 find_head 的产出。
+                    _n2, _vn = MB.head_after_valley(
+                        ffmpeg, src, cs, onset_abs, _tf,
+                        tmp_dir=os.path.join(scratch, "_tmp"))
+                    if _n2 is not None:
+                        log("  音乐边界·头: find_head 未检出 → 切入点静音谷兜底 "
+                            "%.2f → %.2f（%s）" % (cs, _n2, _vn))
+                        _nh, _hn = _n2, _vn
+                    else:
+                        log("  音乐边界·头: find_head 未检出，且切入点静音谷兜底不适用"
+                            "（%s）→ 维持 %.2f" % (_vn, cs))
+                if _nh is not None and abs(_nh - cs) > 0.5:
+                    log("  音乐边界·头: %.2f → %.2f（%s，原切点 %+.2fs）"
+                        % (cs, _nh, _hn, _nh - cs))
+                    cs = _nh
+                else:
+                    log("  音乐边界·头: 维持 %.2f（%s）"
+                        % (cs, _hn or "未检出，与现切点一致"))
+                # 尾部特征窗：末句往前 14s 到往后 150s。为什么不是 62s（2026-10-13）：
+                #   末句歌词与她「实际唱完」之间可以隔很久（末段副歌重复 / 加唱 / 长尾奏），
+                #   2026-10-13《刻在我心底的名字》末句尾 5491.75、唱到 5558、伴奏 5567 才停
+                #   → 62s 窗刚够不到静音边界，find_tail 只能拿「最后一个像音乐的帧」交差，
+                #   把 78.8s 真演唱切掉。窗口放到 150s 后静音边界（5567.25）落在窗内。
+                _pt = MB.profile(ffmpeg, src, _tl - 14.0, _tl + 150.0,
+                                 tmp_dir=os.path.join(scratch, "_tmp"))
+                _nt, _tn = MB.find_tail(_pt, _tl, fwd=144.0,
+                                        ffmpeg=ffmpeg, src=src,
+                                        tmp_dir=os.path.join(scratch, "_tmp"))
+                if _nt is not None and abs(_nt - ce) > 0.5:
+                    log("  音乐边界·尾: %.2f → %.2f（%s，原切点 %+.2fs）"
+                        % (ce, _nt, _tn, _nt - ce))
+                    ce = _nt
+                else:
+                    log("  音乐边界·尾: 维持 %.2f（%s）"
+                        % (ce, _tn or "未检出，与现切点一致"))
+            else:
+                log("  音乐边界: 歌词锚点不足（首句=%s 末句=%s）→ 维持波形精修切点"
+                    % (_tf, _tl))
+        except Exception as _e:
+            reliable = False
+            log("  音乐边界: 跳过（%s）" % (str(_e) or repr(_e))[:120])
+
+    # 2.45 前奏起点（原曲对齐 · 权威判定）2026-11-29 —— RULES §173
+    #   旧链路全靠能量/音乐帧启发式（find_head 取最早合格音乐帧、head_after_valley
+    #   取深静音谷后沿、wave_refine 取活动沿），在三种情形**必然**错位：
+    #     ① 先说几句话再放伴奏 → 说话被当前奏，切早（11/28 实测早 16.92s）
+    #     ② 先试唱一句再重新开始 → 伪起点，切早（昨日青空 / 晚婚）
+    #     ③ 几乎无前奏直接开唱   → 切点被推到第一句人声，连前奏带第一句一起丢
+    #        （11/28《さよならミッドナイト》实测丢 7s，成片从第二句唱起）
+    #   根因是这些判据都在问「这段能量像不像音乐」，而正确答案只取决于
+    #   「这段等于原曲的第几秒」。伴奏就是原曲文件本身（同源），所以这是纯
+    #   对齐问题 —— 开源界（audalign 音频指纹 / librosa chroma 互相关 / DTW）
+    #   的标准做法。测出偏移即**覆盖**上面全部启发式结果。
+    _intro = None
+    try:
+        if _ex_s is not None:
+            # 人工核定切点（RULES 铁律）：清唱/无伴奏片的原曲对齐必然跑飞，
+            # 前奏对齐在这里只负责给 2.5 提供参考曲，绝不能覆盖 cs。
+            log("  前奏起点: 人工核定切点 %.2f → 跳过原曲对齐覆盖" % cs)
+        elif _ref_info.get("ok"):
+            _intro = intro_start.detect(ffmpeg, src, _ref_info["ref"], cs, log=log)
+            if _intro.get("ok"):
+                log("  前奏起点: %.3f（原曲对齐 移调%+d 峰值%.2f 残差中位%.3fs "
+                    "起音+%.0fdB 谷%.3f）→ 切点 %.2f → %.2f"
+                    % (_intro["intro_abs"], _intro["rot"], _intro["score"],
+                       _intro.get("residual_med") or 0.0, _intro.get("rise_db") or 0.0,
+                       _intro.get("valley") or 0.0, cs, _intro["cut_start"]))
+                cs = _intro["cut_start"]
+                onset_abs = _intro["intro_abs"]
+            else:
+                log("  前奏起点: 原曲对齐不可用（%s）→ 沿用启发式切点 %.2f"
+                    % ("；".join(_intro.get("notes") or ["?"]), cs))
+        else:
+            log("  前奏起点: 无参考原曲（%s）→ 沿用启发式切点 %.2f"
+                % (_ref_info.get("reason", "?"), cs))
+    except Exception as _e:
+        reliable = False
+        log("  前奏起点: 跳过（%s）" % (str(_e) or repr(_e))[:120])
+
+    # 2.48 正式演唱切入点 v3（2026-12-13）—— RULES §213
+    #   上面 1.5 / 2.2 / 2.45 三步问的都是同一类问题：「这段音频像不像音乐」。
+    #   而「先放一遍/两遍试听，再从头正式唱」里，试听与正片是**同一份伴奏文件**：
+    #   编曲、chroma、甚至指纹完全一致 —— 任何音乐性判据在这类场次上必然失效
+    #   （实测 12/13《Kiss Me》试听 3 次、《修羅場》2 次，《シュガー》直接把
+    #   试听切进了成片）。v3 换了一个问题：**哪一次伴奏能在时间上接住后面那段
+    #   持续演唱**（时长判据 + 「按停/重放」取代判据，见 entry_detector_v3）。
+    #   它只产出建议；采不采纳由 ENTRY_DETECTOR_VERSION 决定，人工核定永远最高优先。
+    _e3, _e3_ver = None, ENTRY3.version()
+    if _e3_ver != "legacy":
+        if _ex_s is not None:
+            log("  切入点 v3: 人工核定 %.2f 优先 → 跳过自动检测" % cs)
+        else:
+            try:
+                _od3 = linfo.get("netease_duration_ms")
+                _od3 = (float(_od3) / 1000.0) if _od3 else seg.get("orig_duration_s")
+                _e3 = ENTRY3.detect(
+                    ffmpeg, src, seg["start"], seg["end"],
+                    lrc_text=(src_lrc or lrc or ""),
+                    srt_entries=srt_entries or [],
+                    official_dur=(float(_od3) if _od3 else None),
+                    json_path=os.path.join(out_dir, base + ".entry_v3.json"),
+                    timeline_out=os.path.join(out_dir, base + ".entry_v3.txt"),
+                    log=log)
+            except Exception as _e:
+                reliable = False
+                log("  切入点 v3: 异常跳过（%s）→ 沿用 %.2f"
+                    % ((str(_e) or repr(_e))[:120], cs))
+                _e3 = None
+            if _e3 and _e3.get("ok"):
+                _new3 = float(_e3["cut_start"])
+                _d3 = _new3 - cs
+                if _e3_ver == "compare":
+                    # compare：只报差异，**不动切点**（新旧必须用同一原始音频与时间范围）
+                    log("  切入点 v3（compare·不改切点）: legacy %.2f / v3 %.2f → "
+                        "差 %+.2fs；置信度 %.2f/%s（%s）"
+                        % (cs, _new3, _d3, _e3["confidence"], _e3["level"],
+                           base + ".entry_v3.txt"))
+                elif abs(_d3) >= 0.02:
+                    log("  切入点 v3: 采信 %.2f → %.2f（%+.2fs，置信度 %.2f/%s）%s"
+                        % (cs, _new3, _d3, _e3["confidence"], _e3["level"],
+                           "  ⚠ 需人工复核" if _e3.get("need_review") else ""))
+                    cs = _new3
+                    # 轴口径（§210）：歌词/人声锚点都是**绝对时刻**，只有切点边界变，
+                    # 所以把 _intro 的 cut_start 同步换掉 —— 轴随切点整体平移。
+                    if _intro:
+                        _intro["cut_start"] = cs
+                else:
+                    log("  切入点 v3: 与现切点一致（%.2f，差 %+.3fs）" % (cs, _d3))
+                for _n3 in (_e3.get("notes") or []):
+                    log("  切入点 v3 · %s" % _n3)
+            elif _e3:
+                log("  切入点 v3: 未采纳（%s）→ 沿用启发式 %.2f"
+                    % ((_e3.get("reason") or "检测失败")[:120], cs))
+
+    if _e3_ver != "compare" and _e3 and _e3.get("need_review") and _ex_s is None:
+        raise PreRenderGateError("切入点需人工复核：" + str(_e3.get("reason")))
+    return cs, ce, onset_abs, _intro, _e3, _e3_ver, reliable
+
+
+def _qc_inputs(mp4, entry, deep, cache, ffmpeg):
+    fields = ("cut_start", "cut_end", "head_pad", "cover_sec", "tail_sec", "fade_sec",
+              "orig_duration_s", "timeline_offset_s", "renderer", "title")
+    stem = os.path.splitext(mp4)[0]
+    lyrics = [memo.content_key(entry.get(k) or stem + suffix) for k, suffix in
+              (("lrc_path", ".lrc"), ("lrc_src_path", ".src.lrc"))]
+    return [stages.fingerprint(mp4), lyrics, {k: entry.get(k) for k in fields}, deep,
+            cache.tool(ffmpeg), cache.tool(CFG.ffprobe())]
+
+
+def _checkpoint_render(cache, job, workdir, ffmpeg, media):
+    """Resume only checked video intermediates. QC still runs on the muxed file."""
+    from renderer.live_render import FSRC, font_path
+    params = {k: v for k, v in job.items() if k not in {"source", "out"}}
+    for k in ("audio", "lrc", "track", "trans", "watermark", "sticker"):
+        if params.get(k):
+            params[k] = memo.content_key(params[k])
+    fonts = {k: stages.fingerprint(font_path(k)) for k in FSRC}
+    cache.run("render", [media, params, fonts],
+              lambda: render_player_video(workdir, job, ffmpeg),
+              files=[job["out"]], code=("renderer/live_render.py", _render_player_video_live),
+              packages=("moderngl", "numpy", "Pillow"))
+
+
+def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_entries=None,
+                scheme_override=None, cache=None, source_key=None):
+    """切入点检测 → 波形精修 → 原曲分析（尾部切点/时间轴） → MP3 → 歌词/封面
+    → 播放器渲染 → 混流。检测与同步各环节失败均自动降级，不影响正常产出。"""
+    base = out_basename(date, sanitize(disp))   # 【演唱者】歌名【YYYYMMDD歌切】
+    out_mp4 = os.path.join(out_dir, base + ".mp4")
+    out_mp3 = os.path.join(out_dir, base + ".mp3")
+    scratch = os.path.dirname(out_dir)
+    onset_abs = None
+    # segments.audio_source：外部预拼接音轨（如現場断歌后人工对齐拼好的 MP3）。
+    # 存在且可读时，第 3 步直接转它出 out_mp3，跳过从源视频切音轨；
+    # 歌词/时间轴仍按 out_mp3 走完整对齐链（CTC/DTW 会以拼接后的实际音轨为准）。
+    _audio_src = (seg.get("audio_source") or "").strip()
+    if _audio_src and not os.path.isabs(_audio_src):
+        _audio_src = os.path.join(workdir, _audio_src)
+    if _audio_src and not os.path.exists(_audio_src):
+        raise FileNotFoundError(_audio_src)
+    if _audio_src:
+        log("  外部音轨: %s（跳过源切音轨）" % _audio_src)
+
+    cache = cache or stages.StageCache(workdir, log)
+    source_key = source_key or stages.fingerprint(src)
+    media = [source_key, cache.tool(ffmpeg)]
+    _ex_s, _ex_e = seg.get("cut_start_abs"), seg.get("cut_end_abs")
+    cs, ce, onset_abs, ref = cache.run(
+        "rough", [media, seg["start"], seg["end"], _ex_s, _ex_e],
+        lambda: _rough_cut(ffmpeg, src, seg, scratch),
+        code=(_rough_cut, "wave_refine", "timeline_sync", "onset_v2"), packages=("numpy",))
+
+    # 2. 歌词 + 封面自动匹配（封面：网易云专辑图；歌名识别不受影响）
+    #    artist_hint：曲库里的原唱歌手，用于让搜索结果对准正确版本。
+    #    ref_text：本片段的演唱转写，用于「歌词正文 vs 实际唱了什么」字面比对——
+    #              同名不同歌的错版本（如《泡泡》牛佳钰版 vs 娃娃版）一测即出。
+    #
+    #    ⚠ 演唱版本 vs 原唱标注（用户 2026-10-09 定稿）：fetch_title 是实际演唱
+    #    版本名（如「晚婚 (Live)」），歌词/原曲时长/DTW 对齐按它抓 —— 换成原唱版
+    #    会导致前奏时长不符（江蕙版《晚婚》前奏 ~59s 套进切点 → 前 59s 全说话）、
+    #    Live 改词句丢对齐。歌手名/封面由 segments 的 artist/cover_path 显式
+    #    注入原唱（auto_cut 从曲库取），与演唱版本解耦。
+    fetch_name = (seg.get("fetch_title") or seg["title_guess"] or "").strip()
+    # segments.artist_hint：显式指定「抓哪一版歌词/时长」的歌手提示，优先于曲库原唱。
+    # 用途：实唱是改编版（如《唯一》唱邓紫棋改编、画面仍标原唱告五人）。
+    # 只影响歌词/时长抓取；画面原唱名 artist 与封面 cover_path 仍由 segments 显式指定。
+    _hint = (seg.get("artist_hint") or "").strip() or lookup_library_artist(fetch_name)
+    ref_text = ""
+    # ⚠ audio_source 时 cs/ce 是**外部音轨**的时间轴，和 SRT（源视频绝对时间）不是同一个
+    #   坐标系。拿 cs/ce 去切转写会取到完全无关的一段 → 字面重合率跌到 3%，把正确缓存
+    #   判成「同名不同歌」重抓并覆盖（2026-11-20《给我一个理由忘记》实测）。取词一律用
+    #   seg 的 start/end（源视频里的真实演唱位置）。
+    _rt_a, _rt_b = (seg["start"], seg["end"]) if _audio_src else (cs, ce)
+    if srt_entries:
+        ref_text = "\n".join(t for (a, b, t) in srt_entries if _rt_a - 2 <= a <= _rt_b + 2)
+    def fetch():
+        return lyrics_fetch.fetch_lyrics_and_cover(
+            fetch_name, artist_hint=_hint, dur=ce - cs, ref_text=ref_text,
+            cache_dir=os.path.join(workdir, "_media_cache"),
+        # 封面归属必须用**原唱**（artist），不能用 artist_hint（那只是歌词版本）：
+        # 《唯一》hint=邓紫棋 曾把封面换成 G.E.M. 版，违反「画面标原唱」铁律。
+            cover_artist=(seg.get("artist") or "").strip())
+    local = os.path.join(workdir, "_media_cache", "_lrc_%s.json" % lyrics_fetch.cache_key(fetch_name))
+    lrc, cover_path, linfo = cache.run(
+        "lyrics", [fetch_name, _hint, ce - cs, chunks.digest(ref_text), seg.get("artist"),
+                   lyrics_fetch.FETCH_COVER],
+        fetch, code=("lyrics_fetch", fetch), packages=("opencc-python-reimplemented",),
+        references=lambda v: [local, v[1]],
+        accept=lambda v: bool(v[0]) and not v[2].get("warn_lyrics_mismatch"))
+    # 原唱封面显式覆盖（segments.cover_path，auto_cut 按曲库原唱抓取；缺失则回退抓取结果）
+    _orig_cov = (seg.get("cover_path") or "").strip() if isinstance(seg.get("cover_path"), str) else seg.get("cover_path")
+    if _orig_cov and not os.path.isfile(_orig_cov):
+        raise FileNotFoundError(_orig_cov)
+    if _orig_cov:
+        cover_path = _orig_cov
+        linfo["cover_source"] = "原唱封面(曲库:%s)" % (seg.get("artist") or "?")
+    if _hint:
+        log("  曲库歌手提示: %s" % _hint)
+    # segments 可显式指定原曲官方时长（秒）——G3 闸门与 manifest.orig_duration_s 都以它为先。
+    # ⚠ 2026-10-19 修：G3 的报错文案一直写着「请联网核实后写入 segments 的
+    #   orig_duration_s」，但代码只读 linfo（缓存/歌词站），补了 segments 仍被同一句拦住。
+    #   真实案例《雪の轍》：缓存给的是 274.0s 原版，而她放的是 203.2s 高田詩緒 Remix，
+    #   若按缓存值出片，QC D01 会算成 193.1/274.0=0.70 判 BLOCK。
+    #   这里统一归一化进 linfo，让下游（闸门/清单/日志）只有一个口径。
+    _seg_orig = seg.get("orig_duration_s")
+    try:
+        _seg_orig = float(_seg_orig) if _seg_orig else None
+    except (TypeError, ValueError):
+        _seg_orig = None
+    if _seg_orig:
+        _od_old = linfo.get("netease_duration_ms")
+        linfo["netease_duration_ms"] = int(round(_seg_orig * 1000))
+        if _od_old and abs(_od_old / 1000.0 - _seg_orig) > 1.5:
+            log("  ⚠ 原曲时长以 segments 为准：%.1fs（歌词站/缓存给的是 %.1fs）"
+                % (_seg_orig, _od_old / 1000.0))
+    src_lrc = lrc or ""          # 抓取原文快照：QC 用它做「逐字一致」比对（拦截漏行/翻唱版）
+    # segs.lrc_drop_lines：实况「删减版」时，官方歌词末尾若干行实际上没被唱到。
+    # ⚠ 不是「漏行」豁免开关 —— 必须先用 ASR 证明确实没有人声（2026-10-10《昨日青空》
+    #   实测：官方 44 行，实况只唱 41 行；末 3 行落点 7836~7866 本场 SenseVoice 0 字 +
+    #   上游 SRT 7810~7869 无条目 + 波形淡出到数字零，三重证据）。
+    # ⚠⚠ 必须**同时剔除「渲染用歌词轴 lrc」与「QC 参考文本 src_lrc」**：
+    #   2026-10-13《恋爱困难少女》实测，原实现只剔 src_lrc（QC 参考）→ 未唱的 8 行
+    #   （L52 歌中台词「你先吃我突然有个会要开」+ L53~L59 制作人员 credits）照样进
+    #   CTC 对齐、照样渲染进成片 → QC L02 报「源 51 行 / 成片 59 行，多 8 行」BLOCK，
+    #   且 L05 尾部 8 行全部 0.0s（CTC 把匹配不上的行压成零时长）。
+    # ⚠⚠ 行号口径 = **非空行**序号（与 segments 里行号的推导方式一致）。
+    #   2026-10-13《屑屑》实测：源歌词含空行（#22/#54），按「原始行号」剔 [53,54,55]
+    #   会把真唱末句「有一段旋律 在我没洗的脑袋循环」+「音乐制作」误剔、却留下
+    #   「贝斯/混音」两条 credits —— 空行使两种编号错位，剔错后成片末句字幕整句消失。
+    _drop = seg.get("lrc_drop_lines") or []
+    if _drop and lrc:
+        _set = {int(x) for x in _drop}
+        _ls = lrc.splitlines()
+        _ne = 0
+        _keep, _dropped = [], []
+        for _l in _ls:
+            if _l.strip():
+                _ne += 1
+                if _ne in _set:
+                    _dropped.append(_l)
+                    continue
+            _keep.append(_l)
+        if _dropped:
+            log("  歌词剔除: 实况未唱的 %d 行（原文 %d → %d 行，非空行号 %s）"
+                % (len(_dropped), len(_ls), len(_keep), sorted(_set)))
+            for _l in _dropped:
+                log("    - %s" % _l)
+            lrc = "\n".join(_keep)
+            src_lrc = lrc          # QC 参考文本与渲染轴保持一致，否则 L02 必然报「多 N 行」
+        else:
+            log("  ⚠ 歌词剔除: 行号 %s 未命中任何非空行，未剔除任何内容" % sorted(_set))
+    # ⚠ note 会显示在主画面底部（给观众看的文案），不是技术备注位。
+    #   超长会被播放器缩到 9px + 省略号，虽不再溢出画面，但一整行术语压在画面底部观感很差。
+    #   技术细节写 note_technical（不上屏）。这里硬拦，避免整片渲完才发现。
+    _note = (seg.get("note") or "").strip()
+    if len(_note) > NOTE_MAX_CHARS:
+        log("  ⚠ 歌曲注释 %d 字，超过 %d 字上限（画面底部只放得下一句短句）→ 已忽略 note，"
+            "技术细节请写 note_technical" % (len(_note), NOTE_MAX_CHARS))
+        log("    被忽略的内容：%s…" % _note[:60])
+        seg["note"] = ""
+        seg["note_rejected"] = _note
+    elif _note:
+        log("  歌曲注释（%d 字，上屏）：%s" % (len(_note), _note))
+    #⚠ 取原唱要**优先 segments 的显式标注**：歌词站的 artist 字段常误配翻唱者
+    #   （2026-10-08实测《反方向的钟》LRCLIB 返回「乐乐仔」，原唱应为周杰伦）。
+    #   下方 meta 用的也是同一个值，这里必须同步，否则日志会打印出
+    #   与画面不同的原唱名，误导排查（画面其实是对的）。
+    artist = (seg.get("artist") or linfo.get("artist") or "").strip()
+    tags = seg.get("tags") or "翻唱, 现场版"
+    # 歌词完整性：末行时间戳 / 本片段时长的覆盖率。低于 80% 基本可断定尾部歌词掉了
+    # （重复副歌、outro 是重灾区），显式告警以便人工复核，避免默默渲染残缺歌词。
+    _cov = linfo.get("lyrics_coverage")
+    log("  歌词: %s（%d 行）| 原唱: %s%s | 封面: %s" % (
+        linfo.get("lyrics_source"), len((lrc or "").splitlines()),
+        artist or "未知",
+        "（歌词站标 %s，已用segments 标注纠正）" % linfo["artist"]
+        if seg.get("artist") and linfo.get("artist")
+        and seg["artist"] != linfo["artist"] else "",
+        linfo.get("cover_source")))
+    if lrc and _cov is not None and (ce - cs) > 1:
+        _flag = " ⚠ 疑似残缺，请复核是否漏 outro/重复副歌" if _cov < 0.80 else ""
+        log("  歌词完整性: 末行 %.1fs / 片段 %.1fs = %.0f%%%s" % (
+            linfo.get("lyrics_tail_sec", 0.0), ce - cs, _cov * 100, _flag))
+    if linfo.get("warn_t2s"):
+        log("  ⚠ %s" % linfo["warn_t2s"])
+    if linfo.get("warn_lyrics_mismatch"):
+        log("  ⚠⚠ 歌词版本存疑：%s" % linfo["warn_lyrics_mismatch"])
+    elif ref_text and linfo.get("lyrics_overlap") is not None:
+        log("  歌词一致性: 与演唱内容字面重合 %.0f%%（OK）"
+            % (linfo["lyrics_overlap"] * 100))
+
+    _ref_info = None
+    try:
+        ref_artist = linfo.get("artist") or artist
+        _ref_info = cache.run(
+            "reference", [fetch_name, ref_artist],
+            lambda: timeline_sync.match_ref(fetch_name, ref_artist, workdir, log=log),
+            code=("timeline_sync", "lyrics_sync"), accept=lambda v: bool(v.get("ok")),
+            references=lambda v: [v["ref"]])
+    except Exception as exc:
+        log("原曲匹配异常：" + str(exc))
+    bounds_inputs = [media, cs, ce, onset_abs, _ex_s, _ex_e, seg["start"], seg["end"],
+                     seg.get("orig_duration_s"), linfo.get("netease_duration_ms"),
+                     stages.fingerprint((_ref_info or {}).get("ref")),
+                     chunks.digest([srt_entries, src_lrc, lrc]), ENTRY3.version(), ENTRY3.load_params()]
+    diagnostics = [os.path.join(out_dir, base + ext) for ext in (".entry_v3.json", ".entry_v3.txt")]
+    cs, ce, onset_abs, _intro, _e3, _e3_ver, _ = cache.run(
+        "bounds", bounds_inputs,
+        lambda: _performance_bounds(ffmpeg, src, seg, scratch, srt_entries, out_dir, base,
+                                    cs, ce, onset_abs, src_lrc, lrc, linfo, _ref_info),
+        code=(_performance_bounds, lyric_time_span, "music_bounds", "intro_start",
+              "entry_detector_v3", "onset_v2", "vocal_activity", "lyrics_sync"),
+        packages=("numpy", "librosa", "scipy"),
+        files=diagnostics if _ex_s is None and ENTRY3.version() != "legacy" else (),
+        accept=lambda v: v[-1] and (not v[4] or v[4].get("ok")))
+    # 2.5 原曲分析（默认执行）：全曲 DTW 速度比 + 局部互相关校正锚点。
+    #     产出 ①精确伴奏结束点（尾部切点 = 乐句结束 + 余韵）②歌词时间轴。
+    #     ⚠ 用 fetch_name + 抓取到的演唱版歌手下载原曲 —— 她唱的是哪版就对齐哪版；
+    #       传原唱歌手会把原唱版伴奏下载来 DTW（编曲不同 → slope 跑飞 → 降级）。
+    sync = cache.run(
+        "sync", [media, stages.fingerprint((_ref_info or {}).get("ref")), onset_abs, cs, ce,
+                 fetch_name, linfo.get("artist") or artist, chunks.digest(lrc)],
+        lambda: timeline_sync.analyze(fetch_name, linfo.get("artist") or artist,
+                                      ffmpeg, src, onset_abs, cs, ce, lrc or "",
+                                      workdir, ref_info=_ref_info, log=log, tmp_dir=scratch),
+        code=("timeline_sync", "lyrics_sync", "onset_v2"), packages=("numpy", "librosa"),
+        accept=lambda v: bool(v.get("ok")))
+    if sync.get("ok"):
+        corr = ("，互相关校正 %+.3fs" % -sync["med"]) if sync.get("corrected") else ""
+        log("  原曲分析: slope=%.5f 残差RMS=%.3fs%s，锚点=%.3f" % (
+            sync["slope"], sync.get("rms", 0.0), corr, sync["onset_abs"]))
+        new_ce = round(sync["song_end_abs"] + timeline_sync.TAIL_KEEP, 3)
+        if _ex_e is not None:
+            log("  尾部切点: 人工核定 %.2f（原曲结束点 %.2f 不采用）" % (ce, new_ce))
+        elif not _audio_src and cs + MIN_SEC <= new_ce < ce - 0.5:
+            _first, _last = lyric_time_span(srt_entries or [], src_lrc, cs, ce + 5)
+            if _last and _last > new_ce + 1.5:
+                raise PreRenderGateError("参考结束点会截断现场演唱，需复核加唱段")
+            log("  尾部切点: %.2f → %.2f（伴奏结束 + %.1fs 余韵）" % (
+                ce, new_ce, timeline_sync.TAIL_KEEP))
+            ce = new_ce
+        elif _audio_src:
+            log("  尾部切点: 外部音轨接管，维持 %.2f（音轨时长另算）" % ce)
+        else:
+            log("  尾部切点: 维持波形精修 %.2f（原曲结束点不在合理区间）" % ce)
+    else:
+        log("  原曲分析: 不可用（%s）→ 尾部/时间轴走降级链" % sync.get("reason", "?"))
+    dur = ce - cs
+
+    # 2.7 落盘校验：源还在录制时，读取越过真实尾部会「静默截断 / 空文件」(rc=0)
+    _sdur, _smargin = assert_src_covers(ffprobe, src, ce)
+    if _smargin is not None and _smargin < LIVE_TAIL_MARGIN:
+        log("  ⚠ 源文件疑似仍在录制：总长 %.1fs，切点距文件尾仅 %.1fs（<%.0fs）"
+            % (_sdur, _smargin, LIVE_TAIL_MARGIN))
+
+    dur, head_pad = cache.run(
+        "audio", [stages.fingerprint(_audio_src) if _audio_src else source_key,
+                  cache.tool(ffmpeg), cache.tool(ffprobe), seg["title_guess"],
+                  None if _audio_src else (cs, dur), os.getenv("SONGCUT_HEAD_PAD")],
+        lambda: _prepare_audio(ffmpeg, ffprobe, src, seg, cs, dur, _audio_src, out_mp3),
+        code=(_prepare_audio, _ensure_head_silence), files=[out_mp3])
+    override = _override_path(workdir, seg, disp)
+    lrc, src_lrc, tl_src, tl_offset = cache.run(
+        "axis", [media, stages.fingerprint(out_mp3), cs, ce, head_pad, base, date,
+                 chunks.digest(srt_entries), chunks.digest([lrc, src_lrc]), sync, _intro,
+                 stages.fingerprint((_ref_info or {}).get("ref")), override, stages.fingerprint(override)],
+        lambda: _align_axis(ffmpeg, src, srt_entries, out_mp3, cs, ce, head_pad, workdir,
+                            date, base, lrc, src_lrc, sync, _intro, _ref_info, override),
+        code=(_align_axis, _pick_timeline, _shift_lrc, "ctc_align", "char_align",
+              "intro_start", "lyric_align", "timeline_sync", "vocal_activity"),
+        packages=("numpy", "funasr", "torch", "librosa"), accept=lambda v: bool(v[0]) and v[2] != "raw")
+
     starts = _lrc_line_starts(lrc)
     if any(a > b for a, b in zip(starts, starts[1:])):
         raise PreRenderGateError("原始歌词时间逆序")
@@ -2329,7 +2429,11 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     _audit = {}
     if lrc and os.path.exists(out_mp3):
         try:
-            _sv = char_align.slide_verify(lrc, out_mp3, workdir, log=log)
+            _sv = cache.run(
+                "audit", [chunks.digest(lrc), stages.fingerprint(out_mp3)],
+                lambda: char_align.slide_verify(lrc, out_mp3, workdir, log=log),
+                code=("char_align", "vocal_activity", "ctc_align"), packages=("numpy", "funasr"),
+                accept=lambda v: bool(v.get("judged")))
             if _sv.get("judged"):
                 log("  %s" % _sv.get("summary"))
                 for _f in (_sv.get("fails") or [])[:5]:
@@ -2358,7 +2462,9 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         _gate_fail = [msg for msg in _gate_fail if msg not in duration_flags]
     # G7 出点体检（2026-12-10）：解码 cut 后 4s 判「是否踩在静音区」，渲前就能定死
     try:
-        _tok, _tmsg = _tail_silence_probe(ffmpeg, src, cs, ce, log=log)
+        _tok, _tmsg = cache.run("tail", [media, cs, ce],
+                                lambda: _tail_silence_probe(ffmpeg, src, cs, ce, log=log),
+                                code=(_tail_silence_probe,), accept=lambda v: v[0])
         log("  " + _tmsg)
         if not _tok:
             _gate_fail.append(_tmsg)
@@ -2377,8 +2483,12 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         log("  ⚠ " + _w)
 
     # 3.8 标题装饰方案自动匹配（音频节奏 + 歌词意象 + 封面色调，四维权衡；--scheme 可手动覆盖）
-    dec = decor_pick.pick(seg["title_guess"], artist, lrc or "", cover_path, out_mp3,
-                          force=scheme_override)
+    dec = cache.run(
+        "decor", [seg["title_guess"], artist, chunks.digest(lrc), stages.fingerprint(out_mp3),
+                  memo.content_key(cover_path) if cover_path else None, scheme_override],
+        lambda: decor_pick.pick(seg["title_guess"], artist, lrc or "", cover_path, out_mp3,
+                                force=scheme_override),
+        code=("decor_pick",), packages=("numpy", "Pillow"))
     log("  装饰方案: %d %s（%s）" % (dec["scheme"], dec["name"], dec["reason"]))
 
     # 4. 画面渲染（live 版式：主播画面 + 动态歌词）
@@ -2439,8 +2549,17 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     job["lrc"] = _live_lrc
     job["source"] = src
     job["cutStart"] = round(cs, 3)
-    job["track"] = _live_track(src, cs, ce, workdir, seg.get("title_guess") or "")
-    job["trans"] = _live_trans(seg.get("title_guess") or "", lrc, workdir)
+    track_inputs = [media, cs, ce]
+    job["track"] = cache.run(
+        "track", track_inputs,
+        lambda: _live_track(src, cs, ce, workdir, key=chunks.digest(track_inputs)),
+        code=(_live_track, "tools/face_track.py"), packages=("opencv-python-headless", "numpy"),
+        accept=bool, references=lambda v: [v])
+    job["trans"] = cache.run(
+        "translation", [seg["title_guess"], chunks.digest(lrc)],
+        lambda: _live_trans(seg["title_guess"], lrc, workdir),
+        code=(_live_trans, "lyrics_trans"), accept=bool,
+        references=lambda path: [path, path[:-7] + ".json"])
     job["nvencPreset"] = os.environ.get("SONGCUT_NVENC_PRESET") or "p6"
     job["cover_sec"] = float(os.environ.get("SONGCUT_COVER_SEC") or 3.0)
     job["tail_sec"] = float(os.environ.get("SONGCUT_TAIL_SEC") or TAIL_SEC)
@@ -2465,7 +2584,7 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         log("  ⚠ 音轨副本建立失败（回退直读原文件）：%s" % e)
 
     t0 = time.time()
-    render_player_video(workdir, job, ffmpeg)
+    _checkpoint_render(cache, job, workdir, ffmpeg, media)
 
     # 5. 混流：渲染画面 + MP3 音轨 → 最终 MP4（视频流直拷，音轨 AAC 重编码）
     # 片头封面期间必须完全静音：画面比音轨长 cover_sec 秒，所以要给音轨在**前面**补等长
@@ -2784,7 +2903,10 @@ def _run(args):
         os.makedirs(out_dir, exist_ok=True)
 
     src = find_video(args.date, args.src)
-    vinfo = ffprobe_json(ffprobe, src)
+    cache = stages.StageCache(getattr(args, "preview", args.workdir), log)
+    source_key = stages.fingerprint(src)
+    vinfo = cache.run("recording", [source_key, cache.tool(ffprobe)],
+                      lambda: ffprobe_json(ffprobe, src), code=(ffprobe_json,))
     vdur = float(vinfo["format"]["duration"])
     if not request:
         srts = [args.session_srt]
@@ -2837,7 +2959,11 @@ def _run(args):
                 shutil.copyfile(seg_json, preview)
             seg_json = preview
         data = request or detect_songs(cfg, args.date, srt_path, seg_json, force=args.redetect,
-                            expected_titles=expected_titles)
+                                       expected_titles=expected_titles)
+        if not args.dry_run:
+            cache.run("recognition", [stages.fingerprint(srt_path), chunks.digest(data), expected_titles],
+                      lambda: data, code=(detect_songs, _detect_chunked, _parse_song_item),
+                      accept=lambda r: bool(r["songs"]) and r.get("complete", True))
         if expected_titles and not request:
             cross_validate_titles(data["songs"], expected_titles)
             data["kdocs_expected"] = expected_titles
@@ -2866,7 +2992,8 @@ def _run(args):
 
         # ⚠ 整场 SRT 只在**本场开头**解析一次（原先写在逐首循环里，N 首就重复解析
         # N 次同一份 150 KB 文本）。produce_one 只按切点切片引用它，不修改。
-        srt_entries = parse_srt(srt_path)
+        srt_entries = cache.run("transcript", [stages.fingerprint(srt_path)],
+                                lambda: parse_srt(srt_path), code=(parse_srt, hms_to_sec), accept=bool)
         if not srt_entries:
             raise ValueError("空字幕")
         log("转写索引：%d 条（本场共用，不逐首重读）" % len(srt_entries))
@@ -2884,6 +3011,7 @@ def _run(args):
                 continue
             seg = dict(seg, performance_id=pid)
             tmp = None
+            cache.pending_render = None
             try:
                 if not args.force and not NO_RENDER and delivery.delivered(prev):
                     log("已交付，跳过渲染并复检：" + disp)
@@ -2907,7 +3035,7 @@ def _run(args):
                         ref_extra = produce_one(ffmpeg, ffprobe, src, seg, stage, disp,
                                                 args.date, args.workdir,
                                                 srt_entries=srt_entries,
-                                                scheme_override=args.scheme)
+                                                scheme_override=args.scheme, cache=cache, source_key=source_key)
                 if NO_RENDER:
                     raise PreRenderGateError("未渲染")
                 if _skipped:
@@ -2949,8 +3077,13 @@ def _run(args):
                 # ── 成片自检（判定化）：只解码成片，不重渲。失败项带帧号/时间码/行号 + 修复建议 ──
                 if QC and not getattr(args, "no_qc", False):
                     try:
-                        rep = QC.run_qc(out_mp4, entry=entry, ffmpeg=ffmpeg,
-                                        deep=getattr(args, "qc_deep", False))
+                        qc_inputs = _qc_inputs(out_mp4, entry, args.qc_deep, cache, ffmpeg)
+                        rep = cache.run(
+                            "qc", qc_inputs,
+                            lambda: QC.run_qc(out_mp4, entry=entry, ffmpeg=ffmpeg, deep=args.qc_deep),
+                            code=("qc", "spec", "vocal_activity", "verify_sync"),
+                            packages=("numpy", "opencc-python-reimplemented"),
+                            accept=lambda v: v["passed"], refresh=not _skipped)
                         entry["qc"] = {"passed": rep["passed"], "elapsed_s": rep["elapsed_s"],
                                        "n_block": len(rep["blockers"]), "n_warn": len(rep["warnings"]),
                                        "blockers": [{"id": b["id"], "name": b["name"],
@@ -3001,6 +3134,8 @@ def _run(args):
                         prev.update(entry)
                     else:
                         delivery.publish(stage, mf, manifest, entry, prev, args.keep_mp3)
+                if not _skipped and not args.raw_cut:
+                    cache.published()
                 completed += 1
             except Exception as exc:
                 qc_fail += 1

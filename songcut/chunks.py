@@ -18,7 +18,7 @@ def checkpoint(folder, key, compute, force=False, index=None):
     if not force:
         try:
             record = json.loads(path.read_bytes())
-            if record["status"] == "complete":
+            if record["status"] == "complete" and digest(record["result"]) == record.get("output_sha256"):
                 return record["result"]
         except (OSError, ValueError, TypeError, KeyError):
             pass
@@ -28,5 +28,6 @@ def checkpoint(folder, key, compute, force=False, index=None):
     except Exception as exc:
         atomic_json(path, {"status": "failed", "error": str(exc)[:200]})
         raise
-    atomic_json(path, {"status": "complete", "result": value})
+    atomic_json(path, {"status": "complete", "input_sha256": digest(key), "result": value,
+                       "output_sha256": digest(value), "index": index})
     return value
