@@ -29,7 +29,7 @@ import os
 import re
 import subprocess
 import tempfile
-from songcut import delivery, chunks, memo
+from songcut import delivery, chunks, memo, catalog, stages
 import sys
 import time
 
@@ -325,8 +325,12 @@ def build_candidates(entries, llm_win, workdir, use_llm=True, cfg=None):
         cands.append({"name": name, "src": src, "lines": lines or [], "span": span})
 
     if use_llm:
+        cache = stages.StageCache(workdir, SC.log)
         for _st, _en, lines in llm_win:
-            for c in lyric_locate.identify_by_lines(lines)[:3]:
+            choices = cache.run("lyric-search", [chunks.digest(lines), 3, 8],
+                                lambda: lyric_locate.identify_by_lines(lines),
+                                code=("lyric_locate", "lyrics_fetch"), accept=bool)
+            for c in choices[:3]:
                 add(c["name"], "lyric-search", lines, (_st, _en))
     try:
         lib = json.load(io.open(SC.SONG_LIB_JSON, encoding="utf-8"))
@@ -426,6 +430,32 @@ def _mark_artist_checked(name, workdir, artist_hint):
 
 
 def library_fallback(entries, workdir, log=print):
+    if not SC.SONG_LIB_JSON or os.getenv("SONGCUT_NO_INDEX") == "1":
+        return _scan_library(entries, workdir, log)
+
+    def resolve(name, artist, pos):
+        text = _local_cached_lrc(name, workdir, artist)
+        if text or pos >= LIB_SCAN_MAX:
+            return text, {}
+        text, info = fetch_lrc(name, workdir, artist)
+        if text:
+            _mark_artist_checked(name, workdir, artist)
+        return text, info
+
+    try:
+        with open(SC.SONG_LIB_JSON, encoding="utf8") as f:
+            library = json.load(f)
+        windows = lyric_locate.window_index(entries)
+        hits, changed = catalog.search(os.path.join(workdir, "_cache", "songs.sqlite3"),
+                                       library, workdir, windows, resolve, LIB_SCAN_RECALL, LIB_SCAN_TOP)
+        log("曲库索引更新 %d 首，召回 %d 首" % (changed, len(hits)))
+        return hits
+    except Exception as exc:
+        log("索引不可用，回退原扫描 " + str(exc))
+        return _scan_library(entries, workdir, log)
+
+
+def _scan_library(entries, workdir, log=print):
     """兜底候选来源：拿曲库歌词回整场转写粗筛，找出真被唱过的歌名。
 
     用于「LLM 说有唱歌，但所有候选都核验不过」的场景 —— 说明歌名没能生成，
@@ -484,10 +514,16 @@ def verify_candidate(cand, entries, workdir):
     #   成片前 59s 全是说话，Live 改词句也因歌词版本不同丢对齐。
     # · 成片的**歌手名+封面** → 一律用**原唱**（曲库 artist + 裸歌名抓取），
     #   无论演唱的是 Live/音综/翻唱哪一版。
-    hint = SC.lookup_library_artist(title)      # 演唱版本自己的 hint（通常为空）
+    hint = cand.get("artist") or SC.lookup_library_artist(title)      # 演唱版本自己的 hint（通常为空）
     lrc, info = fetch_lrc(title, workdir, hint)
+    # Catalog duration is a ranking hint only. Never turn it into a verified duration.
+    if cand.get("lrc") and not lrc:
+        lrc, info = cand["lrc"], {"lyrics_source": "catalog"}
     item = {"title": base, "source": cand["src"], "artist_hint": hint or None,
             "lyrics_source": info.get("lyrics_source"), "notes": []}
+    if cand.get("catalog_id"):
+        item["catalog_id"] = cand["catalog_id"]
+        item["version"] = cand["version"]
     if base != title:
         item["sung_version"] = title            # 她实际唱的版本（歌词/切点用这版）
         # 原唱歌手 + 原唱封面：按裸歌名 + 曲库原唱 hint 单独抓取（仅取这两个字段）
@@ -882,7 +918,7 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
             known_spans = [(i["rough_start"], i["rough_end"]) for i in ok_items]
             for c in library_fallback(entries, workdir, log=SC.log):
                 # 与已识别歌曲去重：同一首歌的重复版/同曲不同版本不重复出片
-                if lyric_locate.norm(c["name"]) in known:
+                if not c.get("catalog_id") and lyric_locate.norm(c["name"]) in known:
                     continue
                 item, ok = verify_candidate(c, entries, workdir)
                 if not ok:
@@ -994,7 +1030,8 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
                     # fetch_title：实际演唱版本名（如「晚婚 (Live)」）—— 歌词/原曲时长/
                     # DTW 对齐按这版抓；title_guess 保持曲库裸歌名（文件名/统计口径）。
                     "fetch_title": it.get("sung_version") or it["title"],
-                    "artist": it.get("orig_artist"),        # 原唱歌手（画面标注）
+                    "artist_hint": it.get("artist_hint"),
+                    "artist": it.get("orig_artist") or (it.get("artist_hint") if not it.get("sung_version") else None),        # 原唱歌手（画面标注）
                     "cover_path": it.get("orig_cover_path"),  # 原唱封面（画面标注）
                     "orig_duration_s": it.get("orig_duration_s"),
                     "start": it["rough_start"], "end": it["rough_end"], "lang": "zh",

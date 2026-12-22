@@ -33,8 +33,12 @@ def content_key(path, edges=32768):
     h = hashlib.sha256()
     try:
         with open(path, "rb") as f:
-            for buf in iter(lambda: f.read(1024 * 1024), b""):
-                h.update(buf)
+            # Most lyric files are tiny. Avoid allocating a MiB twice per file on Windows.
+            buf = f.read(32768)
+            h.update(buf)
+            if len(buf) == 32768:
+                for buf in iter(lambda: f.read(1024 * 1024), b""):
+                    h.update(buf)
     except OSError:
         return None
     return h.hexdigest()
