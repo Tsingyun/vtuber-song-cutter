@@ -1013,7 +1013,10 @@ def _session(args, date, workdir, cfg, ffmpeg, ffprobe, src, srts, rep):
                   "⇒ 不能据此定性「本场没唱」，需人工逐句复核（第 49 条）"
                 % (kw_all[0]["start_hms"], len(kw_all)))
 
-    # ── 7. 出片 ────────────────────────────────────────────────
+    _deliver_session(args, date, workdir, src, rep, verified_all, review)
+
+
+def _deliver_session(args, date, workdir, src, rep, verified_all, review):
     rep["songs"] = verified_all + review
     if verified_all and not args.no_cut:
         seg_dir = os.path.join(workdir, "segments")

@@ -115,3 +115,16 @@ def test_production_resume(tmp_path, monkeypatch):
     seg["audio_source"] = str(ext)
     produce()
     assert "track" in cache.hits and "axis" not in cache.hits and calls["audio"] == 2
+
+
+def test_mux_and_qc_contract(tmp_path):
+    from songcut import production, qc
+    source = tmp_path / "silent.mp4"
+    source.write_bytes(b"video")
+    cmd = []
+    production.mux("ffmpeg", {"out": str(source), "cover_sec": 3}, "sound", "out", "256k",
+                   lambda args: (cmd.extend(args) or 0, "", ""), print)
+    assert "adelay=3000:all=1,apad" in cmd and "-shortest" in cmd and not source.exists()
+    entry = dict(cover_sec=3, tail_sec=2, orig_duration_s=100)
+    results = qc.check_boundaries(entry, {"duration": 106}, 1)
+    assert results[0]["ok"] and results[0]["where"]["actual_s"] == 100

@@ -43,7 +43,7 @@ from pathlib import Path
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
-from songcut import chunks, delivery, memo, stages
+from songcut import chunks, delivery, memo, stages, production
 from songcut import config as CFG                     # noqa: E402  集中配置（config.json）
 from songcut import lyrics_fetch                      # noqa: E402  歌词/封面自动匹配
 from songcut import lyric_align                       # noqa: E402  歌词时间轴对齐
@@ -2148,8 +2148,8 @@ def _qc_inputs(mp4, entry, deep, cache, ffmpeg):
 def _checkpoint_render(cache, job, workdir, ffmpeg, media):
     """Resume only checked video intermediates. QC still runs on the muxed file."""
     from renderer.live_render import FSRC, font_path
-    params = {k: v for k, v in job.items() if k not in {"source", "out"}}
-    for k in ("audio", "lrc", "track", "trans", "watermark", "sticker"):
+    params = {k: v for k, v in job.items() if k not in {"source", "out", "audio"}}
+    for k in ("lrc", "track", "trans", "watermark", "sticker"):
         if params.get(k):
             params[k] = memo.content_key(params[k])
     fonts = {k: stages.fingerprint(font_path(k)) for k in FSRC}
@@ -2159,35 +2159,7 @@ def _checkpoint_render(cache, job, workdir, ffmpeg, media):
               packages=("moderngl", "numpy", "Pillow"))
 
 
-def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_entries=None,
-                scheme_override=None, cache=None, source_key=None):
-    """切入点检测 → 波形精修 → 原曲分析（尾部切点/时间轴） → MP3 → 歌词/封面
-    → 播放器渲染 → 混流。检测与同步各环节失败均自动降级，不影响正常产出。"""
-    base = out_basename(date, sanitize(disp))   # 【演唱者】歌名【YYYYMMDD歌切】
-    out_mp4 = os.path.join(out_dir, base + ".mp4")
-    out_mp3 = os.path.join(out_dir, base + ".mp3")
-    scratch = os.path.dirname(out_dir)
-    onset_abs = None
-    # segments.audio_source：外部预拼接音轨（如現場断歌后人工对齐拼好的 MP3）。
-    # 存在且可读时，第 3 步直接转它出 out_mp3，跳过从源视频切音轨；
-    # 歌词/时间轴仍按 out_mp3 走完整对齐链（CTC/DTW 会以拼接后的实际音轨为准）。
-    _audio_src = (seg.get("audio_source") or "").strip()
-    if _audio_src and not os.path.isabs(_audio_src):
-        _audio_src = os.path.join(workdir, _audio_src)
-    if _audio_src and not os.path.exists(_audio_src):
-        raise FileNotFoundError(_audio_src)
-    if _audio_src:
-        log("  外部音轨: %s（跳过源切音轨）" % _audio_src)
-
-    cache = cache or stages.StageCache(workdir, log)
-    source_key = source_key or stages.fingerprint(src)
-    media = [source_key, cache.tool(ffmpeg)]
-    _ex_s, _ex_e = seg.get("cut_start_abs"), seg.get("cut_end_abs")
-    cs, ce, onset_abs, ref = cache.run(
-        "rough", [media, seg["start"], seg["end"], _ex_s, _ex_e],
-        lambda: _rough_cut(ffmpeg, src, seg, scratch),
-        code=(_rough_cut, "wave_refine", "timeline_sync", "onset_v2"), packages=("numpy",))
-
+def _fetch_assets(seg, workdir, cs, ce, srt_entries, _audio_src, cache):
     # 2. 歌词 + 封面自动匹配（封面：网易云专辑图；歌名识别不受影响）
     #    artist_hint：曲库里的原唱歌手，用于让搜索结果对准正确版本。
     #    ref_text：本片段的演唱转写，用于「歌词正文 vs 实际唱了什么」字面比对——
@@ -2327,6 +2299,15 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         log("  歌词一致性: 与演唱内容字面重合 %.0f%%（OK）"
             % (linfo["lyrics_overlap"] * 100))
 
+    return production.Assets(fetch_name, artist, tags, lrc, src_lrc, cover_path, linfo)
+
+
+def _analyze_performance(cache, media, ffmpeg, ffprobe, src, seg, workdir,
+                         out_dir, base, srt_entries, assets, _audio_src, rough):
+    fetch_name, artist, _, lrc, src_lrc, _, linfo = assets
+    cs, ce, onset_abs, ref = rough
+    scratch = os.path.dirname(out_dir)
+    _ex_s, _ex_e = seg.get("cut_start_abs"), seg.get("cut_end_abs")
     _ref_info = None
     try:
         ref_artist = linfo.get("artist") or artist
@@ -2383,7 +2364,6 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
             log("  尾部切点: 维持波形精修 %.2f（原曲结束点不在合理区间）" % ce)
     else:
         log("  原曲分析: 不可用（%s）→ 尾部/时间轴走降级链" % sync.get("reason", "?"))
-    dur = ce - cs
 
     # 2.7 落盘校验：源还在录制时，读取越过真实尾部会「静默截断 / 空文件」(rc=0)
     _sdur, _smargin = assert_src_covers(ffprobe, src, ce)
@@ -2391,23 +2371,14 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
         log("  ⚠ 源文件疑似仍在录制：总长 %.1fs，切点距文件尾仅 %.1fs（<%.0fs）"
             % (_sdur, _smargin, LIVE_TAIL_MARGIN))
 
-    dur, head_pad = cache.run(
-        "audio", [stages.fingerprint(_audio_src) if _audio_src else source_key,
-                  cache.tool(ffmpeg), cache.tool(ffprobe), seg["title_guess"],
-                  None if _audio_src else (cs, dur), os.getenv("SONGCUT_HEAD_PAD")],
-        lambda: _prepare_audio(ffmpeg, ffprobe, src, seg, cs, dur, _audio_src, out_mp3),
-        code=(_prepare_audio, _ensure_head_silence), files=[out_mp3])
-    override = _override_path(workdir, seg, disp)
-    lrc, src_lrc, tl_src, tl_offset = cache.run(
-        "axis", [media, stages.fingerprint(out_mp3), cs, ce, head_pad, base, date,
-                 chunks.digest(srt_entries), chunks.digest([lrc, src_lrc]), sync, _intro,
-                 stages.fingerprint((_ref_info or {}).get("ref")), override, stages.fingerprint(override)],
-        lambda: _align_axis(ffmpeg, src, srt_entries, out_mp3, cs, ce, head_pad, workdir,
-                            date, base, lrc, src_lrc, sync, _intro, _ref_info, override),
-        code=(_align_axis, _pick_timeline, _shift_lrc, "ctc_align", "char_align",
-              "intro_start", "lyric_align", "timeline_sync", "vocal_activity"),
-        packages=("numpy", "funasr", "torch", "librosa"), accept=lambda v: bool(v[0]) and v[2] != "raw")
+    return production.Performance(cs, ce, onset_abs, ref, _ref_info, _intro, _e3, _e3_ver, sync)
 
+
+def _gate_and_snapshot(cache, media, ffmpeg, src, seg, date, disp, workdir,
+                       out_mp3, out_mp4, dur, performance, axis, linfo):
+    cs, ce = performance.start, performance.end
+    _ex_s, _ex_e = seg.get("cut_start_abs"), seg.get("cut_end_abs")
+    lrc, src_lrc, tl_src, _ = axis
     starts = _lrc_line_starts(lrc)
     if any(a > b for a, b in zip(starts, starts[1:])):
         raise PreRenderGateError("原始歌词时间逆序")
@@ -2482,6 +2453,15 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     for _w in _gate_warn:
         log("  ⚠ " + _w)
 
+    return lrc_snap, src_snap
+
+
+def _visual_job(cache, media, src, seg, workdir, out_dir, out_mp4, out_mp3, base, date,
+                assets, performance, axis, head_pad, lrc_snap, scheme_override):
+    _, artist, tags, _, _, cover_path, _ = assets
+    cs, ce, _, _, _ref_info, _, _e3, _, _ = performance
+    lrc, _, tl_src, _ = axis
+    _ex_s = seg.get("cut_start_abs")
     # 3.8 标题装饰方案自动匹配（音频节奏 + 歌词意象 + 封面色调，四维权衡；--scheme 可手动覆盖）
     dec = cache.run(
         "decor", [seg["title_guess"], artist, chunks.digest(lrc), stages.fingerprint(out_mp3),
@@ -2568,99 +2548,70 @@ def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_ent
     log("  画面层：源 %s @ %.2fs｜轨迹 %s｜译文 %s"
         % (os.path.basename(src), cs,
            "有" if job["track"] else "无", "有" if job["trans"] else "无"))
-    # 音轨副本必须在**开渲之前**备好：out_mp3 在 cuts/<date>/ 下，属人看得到的地方，
-    # 并发工具链整理目录时会把它搬走（11-09 实测被搬进 _legacy_<date>/，混流直接报
-    # "No such file or directory"，80 分钟渲染白费）。副本在 _render_tmp 里，谁也动不到。
-    mux_audio = out_mp3
-    try:
-        _mux_copy = os.path.join(os.path.dirname(out_dir),
-                                 "_mux_audio" + os.path.splitext(out_mp3)[1])
-        if os.path.exists(out_mp3):
-            shutil.copy2(out_mp3, _mux_copy)
-            mux_audio = _mux_copy
-        elif os.path.exists(_mux_copy):
-            mux_audio = _mux_copy
-    except OSError as e:
-        log("  ⚠ 音轨副本建立失败（回退直读原文件）：%s" % e)
+    return job, dec, _album, _album_year
 
-    t0 = time.time()
+
+def produce_one(ffmpeg, ffprobe, src, seg, out_dir, disp, date, workdir, srt_entries=None,
+                scheme_override=None, cache=None, source_key=None):
+    """调度单次演唱的处理阶段，返回待验收的成片元数据。"""
+    base = out_basename(date, sanitize(disp))   # 【演唱者】歌名【YYYYMMDD歌切】
+    out_mp4 = os.path.join(out_dir, base + ".mp4")
+    out_mp3 = os.path.join(out_dir, base + ".mp3")
+    scratch = os.path.dirname(out_dir)
+    # segments.audio_source：外部预拼接音轨（如現場断歌后人工对齐拼好的 MP3）。
+    # 存在且可读时，第 3 步直接转它出 out_mp3，跳过从源视频切音轨；
+    # 歌词/时间轴仍按 out_mp3 走完整对齐链（CTC/DTW 会以拼接后的实际音轨为准）。
+    _audio_src = (seg.get("audio_source") or "").strip()
+    if _audio_src and not os.path.isabs(_audio_src):
+        _audio_src = os.path.join(workdir, _audio_src)
+    if _audio_src and not os.path.exists(_audio_src):
+        raise FileNotFoundError(_audio_src)
+    if _audio_src:
+        log("  外部音轨: %s（跳过源切音轨）" % _audio_src)
+
+    cache = cache or stages.StageCache(workdir, log)
+    source_key = source_key or stages.fingerprint(src)
+    media = [source_key, cache.tool(ffmpeg)]
+    _ex_s, _ex_e = seg.get("cut_start_abs"), seg.get("cut_end_abs")
+    cs, ce, onset_abs, ref = cache.run(
+        "rough", [media, seg["start"], seg["end"], _ex_s, _ex_e],
+        lambda: _rough_cut(ffmpeg, src, seg, scratch),
+        code=(_rough_cut, "wave_refine", "timeline_sync", "onset_v2"), packages=("numpy",))
+
+    assets = _fetch_assets(seg, workdir, cs, ce, srt_entries, _audio_src, cache)
+    performance = _analyze_performance(
+        cache, media, ffmpeg, ffprobe, src, seg, workdir, out_dir, base,
+        srt_entries, assets, _audio_src, (cs, ce, onset_abs, ref))
+    cs, ce = performance.start, performance.end
+    dur = ce - cs
+    lrc, src_lrc = assets.lyrics, assets.source_lyrics
+    sync, _intro, _ref_info = performance.sync, performance.intro, performance.reference
+    dur, head_pad = cache.run(
+        "audio", [stages.fingerprint(_audio_src) if _audio_src else source_key,
+                  cache.tool(ffmpeg), cache.tool(ffprobe), seg["title_guess"],
+                  None if _audio_src else (cs, dur), os.getenv("SONGCUT_HEAD_PAD")],
+        lambda: _prepare_audio(ffmpeg, ffprobe, src, seg, cs, dur, _audio_src, out_mp3),
+        code=(_prepare_audio, _ensure_head_silence), files=[out_mp3])
+    override = _override_path(workdir, seg, disp)
+    axis = cache.run(
+        "axis", [media, stages.fingerprint(out_mp3), cs, ce, head_pad, base, date,
+                 chunks.digest(srt_entries), chunks.digest([lrc, src_lrc]), sync, _intro,
+                 stages.fingerprint((_ref_info or {}).get("ref")), override, stages.fingerprint(override)],
+        lambda: _align_axis(ffmpeg, src, srt_entries, out_mp3, cs, ce, head_pad, workdir,
+                            date, base, lrc, src_lrc, sync, _intro, _ref_info, override),
+        code=(_align_axis, _pick_timeline, _shift_lrc, "ctc_align", "char_align",
+              "intro_start", "lyric_align", "timeline_sync", "vocal_activity"),
+        packages=("numpy", "funasr", "torch", "librosa"), accept=lambda v: bool(v[0]) and v[2] != "raw")
+
+    axis = production.Axis(*axis)
+    snapshots = _gate_and_snapshot(cache, media, ffmpeg, src, seg, date, disp, workdir,
+                                   out_mp3, out_mp4, dur, performance, axis, assets.info)
+    job, dec, album, year = _visual_job(cache, media, src, seg, workdir, out_dir, out_mp4,
+                                       out_mp3, base, date, assets, performance, axis,
+                                       head_pad, snapshots[0], scheme_override)
     _checkpoint_render(cache, job, workdir, ffmpeg, media)
-
-    # 5. 混流：渲染画面 + MP3 音轨 → 最终 MP4（视频流直拷，音轨 AAC 重编码）
-    # 片头封面期间必须完全静音：画面比音轨长 cover_sec 秒，所以要给音轨在**前面**补等长
-    # 静音。补完再 apad，否则 -shortest 会反过来把画面尾部截掉（音轨短 3s 就是 3s 黑尾）。
-    # 2026-12-03 起 apad 恒开：结尾渐隐后还有 tail_sec 的纯黑保持（画面比音轨长），
-    # 没有 apad 时 -shortest 会把这截黑场吃掉；apad 只补**静音**，原音频内容不变。
-    _cover = float(job.get("cover_sec") or 0.0)
-    _af = ([("adelay=%d:all=1" % int(round(_cover * 1000)))] if _cover > 0.001 else []) + ["apad"]
-    rc, err = -1, ""
-    try:
-        rc, _, err = run([ffmpeg, "-y", "-v", "error", "-i", render_tmp, "-i", mux_audio,
-                          "-map", "0:v:0", "-map", "1:a:0",
-                          "-c:v", "copy"] + (["-af", ",".join(_af)] if _af else []) +
-                         ["-c:a", "aac", "-b:a", OUT_AUDIO_BR,
-                          "-movflags", "+faststart", "-shortest", out_mp4])
-    finally:
-        # 混流**成功**才收掉 .render.mp4；失败必须留着 —— 4K60 重渲要 80+ 分钟，
-        # 而混流失败通常是音轨/路径一侧的外部问题（11-09 实测：并发的另一条管线把
-        # cuts/<date>/ 整体搬走，MP3 不在原位），留一份就能用 ffmpeg 手工补混，
-        # 一次都不必重渲。旧的「成功失败都删」在 run() 抛异常时还会漏删。
-        if rc == 0:
-            if not _rm_retry(render_tmp, log=log) and os.path.exists(render_tmp):
-                log("  ⚠ 中间成片删不掉（可能被占用）：%s" % render_tmp)
-            _prune_empty_tmp_dir(workdir, date)
-        elif os.path.exists(render_tmp):
-            log("  ⚠ 混流失败，已保留画面中间件供补混：%s" % render_tmp)
-            log("     补混：ffmpeg -i \"<上面那个>\" -i \"%s\" -map 0:v:0 -map 1:a:0 "
-                "%s-c:v copy -c:a aac -b:a %s -movflags +faststart -shortest \"<成片路径>\""
-                % (out_mp3, ("-af \"%s\" " % ",".join(_af)) if _af else "", OUT_AUDIO_BR))
-    if rc != 0:
-        raise RuntimeError("混流失败：%s" % err[-300:])
-    log("  渲染+混流完成，耗时 %.0fs" % (time.time() - t0))
-    tl_brief = None
-    if sync.get("ok"):
-        tl_brief = {k: sync[k] for k in ("slope", "onset_abs", "song_end_abs", "song_len",
-                                         "rms", "med", "n", "sim", "corrected", "head")}
-    _od = linfo.get("netease_duration_ms")
-    if _od:
-        _od = round(_od / 1000.0, 1)
-        _dev = (ce - cs) / _od
-        log("  原曲时长比对: 成片 %.1fs vs 原曲 %.1fs（%+.0f%%）" % (ce - cs, _od, (_dev - 1) * 100))
-        if _dev > 1.10 or _dev < 0.93:
-            log("  ⚠ 时长偏差超限（上限 +10%% / 下限 −7%%）：短了优先查前奏是否被掐"
-                "（比对官方 LRC 首行偏移），长了查是否混入歌后闲聊；"
-                "核定 seg.cut_start_abs/cut_end_abs 后 --force 重渲")
-    expected_frames = (round(60 * job["cover_sec"]) + round(60 * job["tail_sec"])
-                       + round(60 * (job["duration"] + job["head_pad"])))
-    return {"lrc_path": lrc_snap, "lrc_src_path": src_snap, "expected_frames": expected_frames,
-            "cut_start": cs, "cut_end": ce, "head_pad": round(head_pad, 3),
-            "cover_sec": round(float(job.get("cover_sec") or 0.0), 3),
-            "tail_sec": round(float(job.get("tail_sec") or 0.0), 3),
-            "fade_sec": round(float(job.get("fade_sec") or 0.0), 3),
-            # ⚠ artist 必须带出去（2026-12-08 实测）：produce_one 的返回值缺这一项时，
-            #    主流程 entry = {..., **ref_extra} 里就没有 artist，manifest 全写 null ——
-            #    画面是对的（job["artist"] 有值），但归档记录看不出原唱，事后无法核对。
-            "artist": artist,
-            "album": _album, "album_year": _album_year,
-            "timeline_offset_s": (round(tl_offset, 2) if tl_offset is not None else None),
-            "orig_duration_s": (round(linfo["netease_duration_ms"] / 1000.0, 1)
-                                if linfo.get("netease_duration_ms") else None),
-            "onset": round(onset_abs, 3) if onset_abs else None,
-            "entry_shift": round(cs - ref["cut_start"], 3),
-            # v3 检测摘要（台账用）：切点由谁定、置信度多少、是否需复核
-            "entry_v3": ({"cut_start": round(float(_e3["cut_start"]), 3),
-                          "confidence": _e3.get("confidence"),
-                          "level": _e3.get("level"),
-                          "need_review": bool(_e3.get("need_review")),
-                          "version": _e3_ver,
-                          "reason": (_e3.get("reason") or "")[:80]}
-                         if (_e3 and _e3.get("ok")) else None),
-            "timeline_source": tl_src, "timeline": tl_brief,
-            "lyrics_source": linfo.get("lyrics_source"),
-            "cover_source": linfo.get("cover_source"),
-            "scheme": dec["scheme"], "scheme_name": dec["name"],
-            "scheme_reason": dec["reason"], "scheme_auto": dec["auto"],
-            "scheme_signals": dec["signals"]}
+    production.mux(ffmpeg, job, out_mp3, out_mp4, OUT_AUDIO_BR, run, log)
+    return production.receipt(job, performance, assets, axis, snapshots, dec, album, year, log)
 
 
 # ---------------- 清理 ----------------
@@ -2813,6 +2764,96 @@ def _sessions(args):
             log("场次失败 %s：%s" % (src, exc))
             result = 3
     return result
+
+
+def _accept_candidate(args, cache, ffmpeg, ffprobe, seg, disp, out_mp4, out_mp3, ref_extra, _skipped):
+    specs = verify_specs(ffprobe, out_mp4)
+    # 规格判据统一走 songcut/spec.py（分辨率集合 / 帧率集合 / 码率安全区）。
+    ok, _spec_fails = SPEC.check(specs)
+    if ref_extra.get("expected_frames") and specs.get("frames") != ref_extra["expected_frames"]:
+        raise RuntimeError("混流后实际帧数与预期不符")
+    for _f in _spec_fails:
+        log("  ✗ " + _f)
+    if "cut_start" in ref_extra and "cut_end" in ref_extra:
+        # cover_sec 必须算进来：片头封面 3s 是**画面独有**的，成片时长 =
+        # 切点跨度 + head_pad + cover_sec。漏了它每首都会误报「时长偏差超 1.5s」（§166.4）。
+        # tail_sec 同理：结尾黑场也是画面独有的（§178）。
+        want = (ref_extra["cut_end"] - ref_extra["cut_start"]
+                + ref_extra.get("head_pad", 0) + ref_extra.get("cover_sec", 0)
+                + ref_extra.get("tail_sec", 0))
+        if abs(specs["duration"] - want) > 1.5:
+            ok = False
+            log("  ⚠ 成片时长 %.2fs 与音频 %.2fs 偏差超 1.5s" % (specs["duration"], want))
+    log("  规格：%sx%s @%.2ffps %s %d kbps / %s %d kbps %.1fs %.0fMB %s" % (
+        specs["width"], specs["height"], specs["fps"], specs["video_codec"],
+        specs["video_bitrate_kbps"], specs["audio_codec"], specs["audio_bitrate_kbps"],
+        specs["duration"], specs["size_mb"],
+        "✓" if ok else "✗ 规格不符"))
+    entry = {
+        "title": disp, "title_guess": seg["title_guess"],
+        "title_source": seg.get("title_source", "llm"),
+        "start": seg["start_hms"], "end": seg["end_hms"],
+        "confidence": seg["confidence"], "evidence": seg.get("evidence", []),
+        "mp4": out_mp4, "mp3": out_mp3, "specs": specs, "specs_ok": ok,
+        "renderer": ("raw-cut" if args.raw_cut
+                     else ("player-4k60" if OUT_RES >= 2 else "player-1080p60")),
+        "skipped": _skipped,
+        **ref_extra,
+    }
+    entry.update(specs=specs, specs_ok=ok, duration_reviewed=bool(seg.get("duration_reviewed")))
+    # ── 成片自检（判定化）：只解码成片，不重渲。失败项带帧号/时间码/行号 + 修复建议 ──
+    if QC and not getattr(args, "no_qc", False):
+        try:
+            qc_inputs = _qc_inputs(out_mp4, entry, args.qc_deep, cache, ffmpeg)
+            rep = cache.run(
+                "qc", qc_inputs,
+                lambda: QC.run_qc(out_mp4, entry=entry, ffmpeg=ffmpeg, deep=args.qc_deep),
+                code=("qc", "spec", "vocal_activity", "verify_sync"),
+                packages=("numpy", "opencc-python-reimplemented"),
+                accept=lambda v: v["passed"], refresh=not _skipped)
+            entry["qc"] = {"passed": rep["passed"], "elapsed_s": rep["elapsed_s"],
+                           "n_block": len(rep["blockers"]), "n_warn": len(rep["warnings"]),
+                           "blockers": [{"id": b["id"], "name": b["name"],
+                                         "detail": b["detail"], "fix": b["fix"]}
+                                        for b in rep["blockers"]]}
+            entry["qc"]["highlight"] = next(
+                (f for f in rep.get("findings", []) if f["id"] == "L10"), None)
+            log("  自检：%s（%d BLOCK / %d WARN，%.0fs，未重渲）" % (
+                "通过 ✓" if rep["passed"] else "不通过 ✗",
+                len(rep["blockers"]), len(rep["warnings"]), rep["elapsed_s"]))
+            for b in rep["blockers"]:
+                log("    ✗ %s %s：%s" % (b["id"], b["name"], b["detail"][:150]))
+                log("      修复：%s" % (b["fix"] or "")[:200])
+            if not rep["passed"]:
+                raise RuntimeError("自检未通过")
+        except Exception as e:
+            raise RuntimeError("自检失败：%s" % e) from e
+    elif not QC:
+        log("  自检：不可用（songcut.qc 导入失败：%s）" % str(_QC_IMPORT_ERR)[:120])
+    # ── G8 歌词轴独立复测（2026-12-13 事故后新增）────────────────────
+    # 为什么必须单独一道：L09 的锚点来自 vocal_activity（纯音频），而修羅場
+    # 的轴正是「吸附到 vocal_activity 乐句起点」建出来的——两者同源，整轴
+    # 晚 0.96s 时一起偏，QC 全绿放行，用户听到的却是「歌词慢了 1 秒」。
+    # lrc_drift_check 走「窗口 ASR 文本 ↔ 歌词字符序列」的 LCS 反推，与轴
+    # 不同源，能直接量出整轴常数偏移（本次实测 +0.96s，与听感吻合）。
+    # 纯英文歌会报「没有可用歌词行」→ 记日志不拦（判据不适用）。
+    if QC and not getattr(args, "no_qc", False):
+        _lrc_side = os.path.splitext(out_mp4)[0] + ".lrc"
+        if os.path.exists(_lrc_side):
+            probe = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "tools", "lrc_drift_check.py"),
+                 "--media", out_mp4, "--lrc", _lrc_side, "--delivery",
+                 "--pad", "%.3f" % float(entry.get("cover_sec") or 0.0)],
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=1800, env=dict(os.environ, PYTHONUTF8="1"))
+            detail = (probe.stdout + probe.stderr)[-500:]
+            log("G8 " + detail)
+            entry["qc"]["G8"] = detail
+            if probe.returncode:
+                raise PreRenderGateError("G8 轴复测失败或待复核 rc=%s" % probe.returncode)
+    if args.no_qc or not QC or NO_RENDER or not delivery.delivered(entry):
+        raise RuntimeError("未满足交付条件")
+    return entry
 
 
 def _run(args):
@@ -3040,92 +3081,8 @@ def _run(args):
                     raise PreRenderGateError("未渲染")
                 if _skipped:
                     out_mp3 = prev.get("mp3")
-                specs = verify_specs(ffprobe, out_mp4)
-                # 规格判据统一走 songcut/spec.py（分辨率集合 / 帧率集合 / 码率安全区）。
-                ok, _spec_fails = SPEC.check(specs)
-                if ref_extra.get("expected_frames") and specs.get("frames") != ref_extra["expected_frames"]:
-                    raise RuntimeError("混流后实际帧数与预期不符")
-                for _f in _spec_fails:
-                    log("  ✗ " + _f)
-                if "cut_start" in ref_extra and "cut_end" in ref_extra:
-                    # cover_sec 必须算进来：片头封面 3s 是**画面独有**的，成片时长 =
-                    # 切点跨度 + head_pad + cover_sec。漏了它每首都会误报「时长偏差超 1.5s」（§166.4）。
-                    # tail_sec 同理：结尾黑场也是画面独有的（§178）。
-                    want = (ref_extra["cut_end"] - ref_extra["cut_start"]
-                            + ref_extra.get("head_pad", 0) + ref_extra.get("cover_sec", 0)
-                            + ref_extra.get("tail_sec", 0))
-                    if abs(specs["duration"] - want) > 1.5:
-                        ok = False
-                        log("  ⚠ 成片时长 %.2fs 与音频 %.2fs 偏差超 1.5s" % (specs["duration"], want))
-                log("  规格：%sx%s @%.2ffps %s %d kbps / %s %d kbps %.1fs %.0fMB %s" % (
-                    specs["width"], specs["height"], specs["fps"], specs["video_codec"],
-                    specs["video_bitrate_kbps"], specs["audio_codec"], specs["audio_bitrate_kbps"],
-                    specs["duration"], specs["size_mb"],
-                    "✓" if ok else "✗ 规格不符"))
-                entry = {
-                    "title": disp, "title_guess": seg["title_guess"],
-                    "title_source": seg.get("title_source", "llm"),
-                    "start": seg["start_hms"], "end": seg["end_hms"],
-                    "confidence": seg["confidence"], "evidence": seg.get("evidence", []),
-                    "mp4": out_mp4, "mp3": out_mp3, "specs": specs, "specs_ok": ok,
-                    "renderer": ("raw-cut" if args.raw_cut
-                                 else ("player-4k60" if OUT_RES >= 2 else "player-1080p60")),
-                    "skipped": _skipped,
-                    **ref_extra,
-                }
-                entry.update(specs=specs, specs_ok=ok, duration_reviewed=bool(seg.get("duration_reviewed")))
-                # ── 成片自检（判定化）：只解码成片，不重渲。失败项带帧号/时间码/行号 + 修复建议 ──
-                if QC and not getattr(args, "no_qc", False):
-                    try:
-                        qc_inputs = _qc_inputs(out_mp4, entry, args.qc_deep, cache, ffmpeg)
-                        rep = cache.run(
-                            "qc", qc_inputs,
-                            lambda: QC.run_qc(out_mp4, entry=entry, ffmpeg=ffmpeg, deep=args.qc_deep),
-                            code=("qc", "spec", "vocal_activity", "verify_sync"),
-                            packages=("numpy", "opencc-python-reimplemented"),
-                            accept=lambda v: v["passed"], refresh=not _skipped)
-                        entry["qc"] = {"passed": rep["passed"], "elapsed_s": rep["elapsed_s"],
-                                       "n_block": len(rep["blockers"]), "n_warn": len(rep["warnings"]),
-                                       "blockers": [{"id": b["id"], "name": b["name"],
-                                                     "detail": b["detail"], "fix": b["fix"]}
-                                                    for b in rep["blockers"]]}
-                        entry["qc"]["highlight"] = next(
-                            (f for f in rep.get("findings", []) if f["id"] == "L10"), None)
-                        log("  自检：%s（%d BLOCK / %d WARN，%.0fs，未重渲）" % (
-                            "通过 ✓" if rep["passed"] else "不通过 ✗",
-                            len(rep["blockers"]), len(rep["warnings"]), rep["elapsed_s"]))
-                        for b in rep["blockers"]:
-                            log("    ✗ %s %s：%s" % (b["id"], b["name"], b["detail"][:150]))
-                            log("      修复：%s" % (b["fix"] or "")[:200])
-                        if not rep["passed"]:
-                            raise RuntimeError("自检未通过")
-                    except Exception as e:
-                        raise RuntimeError("自检失败：%s" % e) from e
-                elif not QC:
-                    log("  自检：不可用（songcut.qc 导入失败：%s）" % str(_QC_IMPORT_ERR)[:120])
-                # ── G8 歌词轴独立复测（2026-12-13 事故后新增）────────────────────
-                # 为什么必须单独一道：L09 的锚点来自 vocal_activity（纯音频），而修羅場
-                # 的轴正是「吸附到 vocal_activity 乐句起点」建出来的——两者同源，整轴
-                # 晚 0.96s 时一起偏，QC 全绿放行，用户听到的却是「歌词慢了 1 秒」。
-                # lrc_drift_check 走「窗口 ASR 文本 ↔ 歌词字符序列」的 LCS 反推，与轴
-                # 不同源，能直接量出整轴常数偏移（本次实测 +0.96s，与听感吻合）。
-                # 纯英文歌会报「没有可用歌词行」→ 记日志不拦（判据不适用）。
-                if QC and not getattr(args, "no_qc", False):
-                    _lrc_side = os.path.splitext(out_mp4)[0] + ".lrc"
-                    if os.path.exists(_lrc_side):
-                        probe = subprocess.run(
-                            [sys.executable, os.path.join(ROOT, "tools", "lrc_drift_check.py"),
-                             "--media", out_mp4, "--lrc", _lrc_side, "--delivery",
-                             "--pad", "%.3f" % float(entry.get("cover_sec") or 0.0)],
-                            capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", timeout=1800, env=dict(os.environ, PYTHONUTF8="1"))
-                        detail = (probe.stdout + probe.stderr)[-500:]
-                        log("G8 " + detail)
-                        entry["qc"]["G8"] = detail
-                        if probe.returncode:
-                            raise PreRenderGateError("G8 轴复测失败或待复核 rc=%s" % probe.returncode)
-                if args.no_qc or not QC or NO_RENDER or not delivery.delivered(entry):
-                    raise RuntimeError("未满足交付条件")
+                entry = _accept_candidate(args, cache, ffmpeg, ffprobe, seg, disp,
+                                          out_mp4, out_mp3, ref_extra, _skipped)
                 entry.update(performance_id=pid, source=src, skipped=_skipped)
                 if not _skipped or not prev.get("performance_id"):
                     if _skipped:
