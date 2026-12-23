@@ -81,6 +81,8 @@ _FACE_TRACK = os.path.join(ROOT, "tools", "face_track.py")
 # 只到切点/时间轴/MP3 为止，不渲染（--no-render，调试切入点专用）：
 # 验证切入点或歌词轴改动时，没必要为每首歌等 3~4 分钟渲染，更不能覆盖已有成片。
 NO_RENDER = False
+# 复核成片模式：待复核/闸门拦截的歌曲仍渲染一版供人工核看，但不进入正式台账。
+REVIEW_CANDIDATE = False
 
 # 画面底部注释行的字数上限：只放得下一句短句（中文 ≈40 字）
 NOTE_MAX_CHARS = 40
@@ -1342,6 +1344,11 @@ GATE_IGNORE = False                   # --ignore-gate：闸门降级为警告（
 GATE_ALLOW_NO_LRC = False             # --allow-no-lrc：放行无歌词的片
 
 
+def review_mode():
+    """当前是否在产出「待复核成片」：不进入正式台账，仅供人工看片。"""
+    return bool(REVIEW_CANDIDATE)
+
+
 def _pick_timeline(src_lrc, srt_entries, out_mp3, cs, ce, head_pad, workdir, log=print):
     """两条降级通路都算一遍，用「短 ASR 句体检命中率」挑更好的那条。
 
@@ -2154,7 +2161,10 @@ def _performance_bounds(ffmpeg, src, seg, scratch, srt_entries, out_dir, base,
                     % ((_e3.get("reason") or "检测失败")[:120], cs))
 
     if _e3_ver != "compare" and _e3 and _e3.get("need_review") and _ex_s is None:
-        raise PreRenderGateError("切入点需人工复核：" + str(_e3.get("reason")))
+        if REVIEW_CANDIDATE:
+            log("  切入点 v3 需人工复核（复核成片仍产出）：" + str(_e3.get("reason")))
+        else:
+            raise PreRenderGateError("切入点需人工复核：" + str(_e3.get("reason")))
     return cs, ce, onset_abs, _intro, _e3, _e3_ver, reliable
 
 
@@ -2377,11 +2387,14 @@ def _analyze_performance(cache, media, ffmpeg, ffprobe, src, seg, workdir,
             log("  尾部切点: 人工核定 %.2f（原曲结束点 %.2f 不采用）" % (ce, new_ce))
         elif not _audio_src and cs + MIN_SEC <= new_ce < ce - 0.5:
             _first, _last = lyric_time_span(srt_entries or [], src_lrc, cs, ce + 5)
-            if _last and _last > new_ce + 1.5:
+            if _last and _last > new_ce + 1.5 and not REVIEW_CANDIDATE:
                 raise PreRenderGateError("参考结束点会截断现场演唱，需复核加唱段")
-            log("  尾部切点: %.2f → %.2f（伴奏结束 + %.1fs 余韵）" % (
-                ce, new_ce, timeline_sync.TAIL_KEEP))
-            ce = new_ce
+            if _last and _last > new_ce + 1.5:
+                log("  ⚠ 参考结束点会截断现场演唱，需复核加唱段（复核成片沿用现切点 %.2f）" % ce)
+            else:
+                log("  尾部切点: %.2f → %.2f（伴奏结束 + %.1fs 余韵）" % (
+                    ce, new_ce, timeline_sync.TAIL_KEEP))
+                ce = new_ce
         elif _audio_src:
             log("  尾部切点: 外部音轨接管，维持 %.2f（音轨时长另算）" % ce)
         else:
@@ -2452,9 +2465,14 @@ def _gate_and_snapshot(cache, media, ffmpeg, src, seg, date, disp, workdir,
     if duration_flags:
         if not (seg.get("duration_reviewed") is True and _ex_s is not None
                 and _ex_e is not None and linfo.get("netease_duration_ms")):
-            raise PreRenderGateError("；".join(duration_flags))
-        _gate_warn.extend(duration_flags)
-        _gate_fail = [msg for msg in _gate_fail if msg not in duration_flags]
+            if review_mode():
+                _gate_warn.extend(duration_flags)
+                _gate_fail = [msg for msg in _gate_fail if msg not in duration_flags]
+            else:
+                raise PreRenderGateError("；".join(duration_flags))
+        else:
+            _gate_warn.extend(duration_flags)
+            _gate_fail = [msg for msg in _gate_fail if msg not in duration_flags]
     # G7 出点体检（2026-12-10）：解码 cut 后 4s 判「是否踩在静音区」，渲前就能定死
     try:
         _tok, _tmsg = cache.run("tail", [media, cs, ce],
@@ -2465,14 +2483,17 @@ def _gate_and_snapshot(cache, media, ffmpeg, src, seg, date, disp, workdir,
             _gate_fail.append(_tmsg)
     except Exception as _e:                                  # noqa: BLE001
         raise PreRenderGateError("出点体检异常：" + str(_e)) from _e
-    if not _tok and "待复核" in _tmsg:
+    if not _tok and "待复核" in _tmsg and not review_mode():
         raise PreRenderGateError(_tmsg)
-    if _gate_fail and not GATE_IGNORE:
+    if _gate_fail and not (GATE_IGNORE or review_mode()):
         raise PreRenderGateError(
             "%s：渲染前闸门未通过 ——\n      %s\n    "
             "→ 修复后 --force 重渲；确认该片可接受时用 --ignore-gate 放行"
             % (disp, "\n      ".join(_gate_fail)))
-    if _gate_fail and GATE_IGNORE:
+    if _gate_fail and review_mode():
+        log("  ⚠ 复核成片：渲前闸门未通过，仍产出供人工复核（不进入正式交付）：\n      "
+            + "\n      ".join(_gate_fail))
+    elif _gate_fail and GATE_IGNORE:
         log("  ⚠ --ignore-gate 已指定，闸门降级为警告（成片可能不符规格）")
     for _w in _gate_warn:
         log("  ⚠ " + _w)
@@ -2790,6 +2811,42 @@ def _sessions(args):
     return result
 
 
+def _save_review_candidate(workdir, date, pid, disp, reason, stage=None, seg=None, src=None):
+    """把待复核 / 未通过正式验收的成片保留到 cuts/<date>/review/ 供人工复核。
+
+    绝不写 manifest.json，也不改动正式成片；路径写入 reports/review/<pid>.json。
+    返回保留的复核成片路径；本次没有候选成片时返回 None。
+    """
+    base = out_basename(date, sanitize(disp))
+    rdir = os.path.join(workdir, "cuts", date, "review")
+    os.makedirs(rdir, exist_ok=True)
+    kept = {}
+    if stage:
+        for ext, key in ((".mp4", "review_mp4"), (".lrc", "review_lrc"),
+                         (".src.lrc", "review_src_lrc")):
+            srcf = os.path.join(stage, base + ext)
+            if not (os.path.isfile(srcf) and os.path.getsize(srcf) > 0):
+                continue
+            dest = os.path.join(rdir, base + ext)
+            tmp = dest + ".part"
+            shutil.copyfile(srcf, tmp)
+            os.replace(tmp, dest)
+            kept[key] = dest
+    rec = {
+        "performance_id": pid, "source": src, "title": disp,
+        "needs_review": True, "reason": str(reason),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        **kept, "segment": seg,
+    }
+    rj = os.path.join(workdir, "reports", "review", pid + ".json")
+    delivery.atomic_json(rj, rec)
+    if kept.get("review_mp4"):
+        log("  ▶ 待复核成片已保留：%s" % kept["review_mp4"])
+    else:
+        log("  ▶ 待复核记录已更新（本次无可保留成片）：%s" % rj)
+    return kept.get("review_mp4")
+
+
 def _accept_candidate(args, cache, ffmpeg, ffprobe, seg, disp, out_mp4, out_mp3, ref_extra, _skipped):
     specs = verify_specs(ffprobe, out_mp4)
     # 规格判据统一走 songcut/spec.py（分辨率集合 / 帧率集合 / 码率安全区）。
@@ -2849,7 +2906,8 @@ def _accept_candidate(args, cache, ffmpeg, ffprobe, seg, disp, out_mp4, out_mp3,
                 log("    ✗ %s %s：%s" % (b["id"], b["name"], b["detail"][:150]))
                 log("      修复：%s" % (b["fix"] or "")[:200])
             if not rep["passed"]:
-                raise RuntimeError("自检未通过")
+                _bl = "；".join("%s %s" % (b["id"], b["detail"]) for b in rep["blockers"])
+                raise RuntimeError("自检未通过：" + _bl[:300])
         except Exception as e:
             raise RuntimeError("自检失败：%s" % e) from e
     elif not QC:
@@ -2874,7 +2932,10 @@ def _accept_candidate(args, cache, ffmpeg, ffprobe, seg, disp, out_mp4, out_mp3,
             log("G8 " + detail)
             entry["qc"]["G8"] = detail
             if probe.returncode:
-                raise PreRenderGateError("G8 轴复测失败或待复核 rc=%s" % probe.returncode)
+                _hint = [ln.strip() for ln in (probe.stdout or "").splitlines()
+                         if re.search(r"LCS 覆盖率|中位偏差|复测样本噪声过高|命中行数太少", ln)]
+                raise PreRenderGateError("G8 轴复测失败或待复核 rc=%s%s" % (
+                    probe.returncode, ("（%s）" % "；".join(_hint[-3:])) if _hint else ""))
     if args.no_qc or not QC or NO_RENDER or not delivery.delivered(entry):
         raise RuntimeError("未满足交付条件")
     return entry
@@ -2883,8 +2944,9 @@ def _accept_candidate(args, cache, ffmpeg, ffprobe, seg, disp, out_mp4, out_mp3,
 def _run(args):
 
     global OUT_RES, OUT_BITRATE, PERF_NO, LRC_OVERRIDE
-    global GATE_IGNORE, GATE_ALLOW_NO_LRC, NO_RENDER
+    global GATE_IGNORE, GATE_ALLOW_NO_LRC, NO_RENDER, REVIEW_CANDIDATE
     NO_RENDER = bool(getattr(args, "no_render", False))
+    REVIEW_CANDIDATE = False
     log("[render] live 版式：主播画面（面部居中）+ 动态歌词，全显卡直算")
     GATE_IGNORE = bool(getattr(args, "ignore_gate", False))
     GATE_ALLOW_NO_LRC = bool(getattr(args, "allow_no_lrc", False))
@@ -3069,15 +3131,17 @@ def _run(args):
             log("%s %s~%s" % (disp, seg["start_hms"], seg["end_hms"]))
             if args.dry_run:
                 continue
-            if seg.get("needs_review"):
-                log("待人工复核：" + disp)
-                qc_fail += 1
-                continue
+            review_only = bool(seg.get("needs_review"))
+            if review_only:
+                log("待人工复核（仍先产出复核成片，不算正式交付）：" + disp)
             seg = dict(seg, performance_id=pid)
             tmp = None
+            stage = None
+            base = out_basename(args.date, sanitize(disp))
             cache.pending_render = None
+            review_rendered = False
             try:
-                if not args.force and not NO_RENDER and delivery.delivered(prev):
+                if not review_only and not args.force and not NO_RENDER and delivery.delivered(prev):
                     log("已交付，跳过渲染并复检：" + disp)
                     out_mp4 = prev["mp4"]
                     ref_extra = dict(prev)
@@ -3088,7 +3152,6 @@ def _run(args):
                     tmp = tempfile.mkdtemp(dir=render_tmp_dir(args.workdir, args.date))
                     stage = os.path.join(tmp, "candidate")
                     os.mkdir(stage)
-                    base = out_basename(args.date, sanitize(disp))
                     out_mp4 = os.path.join(stage, base + ".mp4")
                     out_mp3 = os.path.join(stage, base + ".mp3")
                     ref_extra = {}
@@ -3102,33 +3165,66 @@ def _run(args):
                                                 scheme_override=args.scheme, cache=cache, source_key=source_key)
                 if NO_RENDER:
                     raise PreRenderGateError("未渲染")
-                if _skipped:
-                    out_mp3 = prev.get("mp3")
-                entry = _accept_candidate(args, cache, ffmpeg, ffprobe, seg, disp,
-                                          out_mp4, out_mp3, ref_extra, _skipped)
-                entry.update(performance_id=pid, source=src, skipped=_skipped)
-                if not _skipped or not prev.get("performance_id"):
+                if review_only:
+                    # 复核项也要先出片给人看：不进 manifest，只放 review/ 目录。
+                    _save_review_candidate(args.workdir, args.date, pid, disp,
+                                           "识别阶段标记待人工复核（时长/顺序/识别置信度）",
+                                           stage=stage, seg=seg, src=src)
+                    review_rendered = True
+                else:
                     if _skipped:
-                        delivery.atomic_json(mf, dict(manifest, songs=[
-                            entry if e is prev else e for e in manifest["songs"]]))
-                        prev.update(entry)
-                    else:
-                        delivery.publish(stage, mf, manifest, entry, prev, args.keep_mp3)
-                if not _skipped and not args.raw_cut:
-                    cache.published()
-                completed += 1
+                        out_mp3 = prev.get("mp3")
+                    entry = _accept_candidate(args, cache, ffmpeg, ffprobe, seg, disp,
+                                              out_mp4, out_mp3, ref_extra, _skipped)
+                    entry.update(performance_id=pid, source=src, skipped=_skipped)
+                    if not _skipped or not prev.get("performance_id"):
+                        if _skipped:
+                            delivery.atomic_json(mf, dict(manifest, songs=[
+                                entry if e is prev else e for e in manifest["songs"]]))
+                            prev.update(entry)
+                        else:
+                            delivery.publish(stage, mf, manifest, entry, prev, args.keep_mp3)
+                    if not _skipped and not args.raw_cut:
+                        cache.published()
+                    completed += 1
             except Exception as exc:
                 qc_fail += 1
                 log("  ✗ %s：%s" % (disp, exc))
-                if isinstance(exc, PreRenderGateError) and not NO_RENDER:
-                    delivery.atomic_json(os.path.join(args.workdir, "reports", "review", pid + ".json"),
-                                         dict(performance_id=pid, source=src, title=disp,
-                                              needs_review=True, reason=str(exc), segment=seg))
+                if not NO_RENDER and not args.no_qc:
+                    reason = str(exc)
+                    try:
+                        _mp4_stage = os.path.join(stage, base + ".mp4") if stage else ""
+                        if _mp4_stage and os.path.isfile(_mp4_stage) and os.path.getsize(_mp4_stage) > 0:
+                            # 已渲出的候选（QC/G8/发布前验收不过）必须留给人工复核。
+                            _save_review_candidate(args.workdir, args.date, pid, disp, reason,
+                                                   stage=stage, seg=seg, src=src)
+                        elif isinstance(exc, PreRenderGateError) and not args.raw_cut and stage:
+                            # 渲前拦截/待复核：仍然先渲一版供人工看（不进入正式台账）。
+                            log("  ↻ 仍先产出待复核成片（不进入正式交付）")
+                            REVIEW_CANDIDATE = True
+                            try:
+                                produce_one(ffmpeg, ffprobe, src, seg, stage, disp,
+                                            args.date, args.workdir, srt_entries=srt_entries,
+                                            scheme_override=args.scheme, cache=cache,
+                                            source_key=source_key)
+                            except Exception as exc2:
+                                log("  ✗ 待复核成片未产出：%s" % str(exc2)[:200])
+                            finally:
+                                REVIEW_CANDIDATE = False
+                            _save_review_candidate(args.workdir, args.date, pid, disp, reason,
+                                                   stage=stage, seg=seg, src=src)
+                        elif isinstance(exc, PreRenderGateError):
+                            _save_review_candidate(args.workdir, args.date, pid, disp, reason,
+                                                   stage=None, seg=seg, src=src)
+                    except Exception as exc2:
+                        log("  ⚠ 待复核成片保留失败：%s" % str(exc2)[:200])
             finally:
                 if tmp and (NO_RENDER or args.no_qc):
                     log("调试文件保留于 " + tmp)
                 elif tmp and not any(x.endswith(".render.mp4") for x in os.listdir(tmp)):
                     shutil.rmtree(tmp, ignore_errors=True)
+            if review_rendered:
+                qc_fail += 1
     if args.dry_run:
         log("预览结束，未交付")
         return 0

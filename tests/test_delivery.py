@@ -103,10 +103,61 @@ def test_auto_missing(tmp_path, monkeypatch):
     assert auto.main() != 0
 
 
-def test_review_never_rendered(run):
+def test_review_still_renders_candidate(run, tmp_path):
+    """复核项不写正式台账，但必须先产出成片供人工看。"""
     for song in run.songs:
         song["needs_review"] = True
-    assert run("--force") != 0 and not run.calls and not run.mf.exists()
+    assert run("--force") != 0
+    assert len(run.calls) == 2 and not run.mf.exists()
+    review_dir = tmp_path / "cuts" / "2026-01-01" / "review"
+    kept = sorted(review_dir.glob("*.mp4"))
+    assert len(kept) == 2 and all(p.stat().st_size > 0 for p in kept)
+    recs = sorted((tmp_path / "reports" / "review").glob("*.json"))
+    assert len(recs) == 2
+    for p in recs:
+        d = json.loads(p.read_bytes())
+        assert d["needs_review"] is True and Path(d["review_mp4"]).is_file()
+
+
+def test_failed_qc_keeps_review_copy(run, tmp_path, monkeypatch):
+    calls = []
+
+    def qc(*a, **kw):
+        calls.append(a)
+        if len(calls) == 1:
+            return dict(passed=False, elapsed_s=1,
+                        blockers=[dict(id="A04", name="静音", detail="x", fix="y")],
+                        warnings=[])
+        return dict(passed=True, elapsed_s=1, blockers=[], warnings=[])
+    monkeypatch.setattr(sc.QC, "run_qc", qc)
+    assert run("--force") == 3
+    songs = run.rows()
+    assert len(songs) == 1 and songs[0]["qc"]["passed"] is True
+    kept = list((tmp_path / "cuts" / "2026-01-01" / "review").glob("*.mp4"))
+    assert len(kept) == 1 and kept[0].read_text() == "1"
+    rec = json.loads(next((tmp_path / "reports" / "review").glob("*.json")).read_bytes())
+    assert rec["needs_review"] is True and Path(rec["review_mp4"]) == kept[0]
+    assert "自检" in rec["reason"]
+
+
+def test_gate_blocked_still_renders_review(run, tmp_path, monkeypatch):
+    date = "2026-01-01"
+    calls = []
+
+    def render(ff, fp, src, seg, stage, disp, *a, **kw):
+        calls.append(sc.REVIEW_CANDIDATE)
+        if len(calls) == 1:
+            raise sc.PreRenderGateError("G3 待人工复核：现场 100.0s / 参考 120.0s")
+        (Path(stage) / (sc.out_basename(date, sc.sanitize(disp)) + ".mp4")).write_text("draft")
+        return dict(cut_start=seg["start"], cut_end=seg["end"])
+    monkeypatch.setattr(sc, "produce_one", render)
+    assert run("--limit", "1", "--force") == 3
+    assert calls == [False, True] and sc.REVIEW_CANDIDATE is False
+    assert not run.mf.exists()
+    kept = list((tmp_path / "cuts" / date / "review").glob("*.mp4"))
+    assert len(kept) == 1 and kept[0].read_text() == "draft"
+    rec = json.loads(next((tmp_path / "reports" / "review").glob("*.json")).read_bytes())
+    assert rec["needs_review"] is True and "G3" in rec["reason"]
 
 
 @pytest.mark.parametrize("mode", ["review", "failed", "empty", "missing-output"])
