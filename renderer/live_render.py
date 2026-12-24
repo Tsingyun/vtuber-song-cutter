@@ -602,6 +602,36 @@ def title_lang(text: str) -> str:
 PUNCT_HEAD = "，。、！？；：）】」』》…》,.!?;:)]}"
 
 
+def split_title_lines(title, fit_px):
+    """封面主标题断行，返回 1~2 行文本。
+
+    · 有空格：只在空格处断，断点取离 40% 字数最近的那个空格（整词不拆）；
+    · 无空格的拉丁标题（Snowman / Believer ...）：**整词保持一行**，绝不从单词
+      中间硬切（2026-12-25《Snowman》被切成「Sno / wman」）。放不下由 fit_px 缩字号；
+    · 中日文：可在任意字间断（按 40% 处）；<=5 字且单行字号仍 >=200px 时保持一行
+      （否则「366日」会被切成「36 / 6日」）。
+    """
+    title = (title or "").strip()
+    n = len(title)
+    if n == 0:
+        return [""]
+    if " " in title:
+        spaces = [i for i, c in enumerate(title) if c == " " and 0 < i < n - 1]
+        if spaces:
+            cut = min(spaces, key=lambda k: abs(k - n * 0.40))
+            l1, l2 = title[:cut].strip(), title[cut:].strip()
+            return [l1] + ([l2] if l2 else [])
+    has_cjk = any(ord(c) >= 0x2E80 for c in title)
+    if not has_cjk:
+        return [title]
+    if n <= 5 and fit_px(title) >= 200.0:
+        return [title]
+    if n < 4:
+        return [title]
+    cut = max(1, int(round(n * 0.40)))
+    return [title[:cut].strip(), title[cut:].strip()]
+
+
 def _split_balanced(toks, sep, cap, wpx):
     """把 tokens 拆成**最少**行数，并在行数不变的前提下让各行宽度尽量均匀。
 
@@ -1285,21 +1315,12 @@ class LiveRenderer:
         # 这个字体的墨迹从 ascender 下方 0.35em 才起笔，按 em 排会压在一起（踩过）。
         tpx = 0.0
         if title:
-            n = len(title)
-            # 断行点：中日文可在任意字间切（按 40% 处就近）；**拉丁标题只能在空格处切**
-            # —— 旧版一律按 40% 字数硬切，"Poker Face"(10 字) 被切成 "Poke"/"r Face"，
-            # 单词从中间断开（2026-12-06 踩到）。含空格时取离 40% 最近的空格。
-            # 短标题不拆行（2026-12-08 实测）：4~5 字按 40% 硬切会断在数字中间 ——
-            # 《366日》被切成「36 / 6日」，半截数字很难看。只有单行字号仍够大
-            # （>=200px，说明拆了反而更小）才保持单行。
-            _single = (n <= 5 and
-                       self._fit_px(title.strip(), self.serif, 900, 780.0, track=-0.02) >= 200.0)
-            cut = n if _single else (max(1, int(round(n * 0.40))) if n >= 4 else n)
-            if " " in title.strip():
-                cands = [i + 1 for i, c in enumerate(title) if c == " " and 0 < i + 1 < n]
-                if cands:
-                    cut = min(cands, key=lambda k: abs(k - n * 0.40))
-            l1, l2 = title[:cut].strip(), title[cut:].strip()
+            # 断行：中日文按 40% 字数断；拉丁标题只在空格处断，单个单词绝不拆开
+            # （规则与回归见 split_title_lines / tests/test_title_split.py）。
+            _fit_title = lambda s: self._fit_px(s, self.serif, 900, 780.0, track=-0.02)
+            _rows = split_title_lines(title, _fit_title)
+            l1 = _rows[0]
+            l2 = _rows[1] if len(_rows) > 1 else ""
             # 字号按**两行里更宽的那行**收敛：只量 l2 会让更长的 l1 溢出画心。
             px = min(self._fit_px(l2 or l1, self.serif, 900, 780.0, track=-0.02),
                      self._fit_px(l1, self.serif, 900, 780.0, track=-0.02),

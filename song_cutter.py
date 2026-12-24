@@ -1458,7 +1458,11 @@ def _pre_render_gate(dur, lrc, linfo, tl_src, cov, date, disp, audit=None,
     # G5 时间轴错位（2026-11-24 新增）：QC 只查行时长/重叠，查不出「唱的与显示的不是同一句」。
     #    11/22《小跳蛙》分段对齐把 L24 漂了 8s 仍 0 BLOCK 出片。判据来自 audit_timeline：
     #    用短 ASR 句（VAD 语音活动真值）取句中点，看该时刻高亮的行是不是正在唱的那行。
-    if audit and audit.get("slide") and audit["slide"].get("judged", 0) >= 8:
+    # 门槛从 8 降到 4（2026-12-25《好き！雪！本気マジック》事故）：快歌/英文词多时
+    # 滑窗只能判出 7 行（judged=7），旧门槛直接整条 G5 不生效 —— 实测中位 -1.23s、
+    # 通过率 25%（字幕整体慢约 1.2s，用户听出来的），预检却呈「无 G5 结论」直接出片。
+    # 4 行以上的中位偏差同样能说明整轴错位；样本少时宁可拦下来人工看一眼。
+    if audit and audit.get("slide") and audit["slide"].get("judged", 0) >= 4:
         _sv = audit["slide"]
         _md, _p90 = _sv.get("median_dev") or 0.0, _sv.get("p90_dev") or 0.0
         _hr = _sv.get("hit_rate") or 0.0
