@@ -2812,14 +2812,25 @@ def _sessions(args):
 
 
 def _save_review_candidate(workdir, date, pid, disp, reason, stage=None, seg=None, src=None):
-    """把待复核 / 未通过正式验收的成片保留到 cuts/<date>/review/ 供人工复核。
+    """把未通过自动验收的成片也直接存进 cuts/<date>/，与通过验收的成片同一个文件夹。
 
-    绝不写 manifest.json，也不改动正式成片；路径写入 reports/review/<pid>.json。
-    返回保留的复核成片路径；本次没有候选成片时返回 None。
+    不写 manifest.json；检查原因与路径写入 reports/review/<pid>.json 备查。
+    已有通过验收的成片不会被覆盖。返回保存的成片路径；本次没有候选成片时返回 None。
     """
     base = out_basename(date, sanitize(disp))
-    rdir = os.path.join(workdir, "cuts", date, "review")
+    rdir = os.path.join(workdir, "cuts", date)
     os.makedirs(rdir, exist_ok=True)
+    # 已通过验收的成片不能被未通过的候选覆盖（旧成片保护）。
+    locked = set()
+    mfj = os.path.join(rdir, "manifest.json")
+    if os.path.isfile(mfj):
+        try:
+            with open(mfj, encoding="utf-8") as f:
+                mf = json.load(f)
+            locked = {os.path.normcase(os.path.abspath(e["mp4"]))
+                      for e in mf.get("songs", []) if e.get("mp4")}
+        except Exception:
+            locked = set()
     kept = {}
     if stage:
         for ext, key in ((".mp4", "review_mp4"), (".lrc", "review_lrc"),
@@ -2828,6 +2839,9 @@ def _save_review_candidate(workdir, date, pid, disp, reason, stage=None, seg=Non
             if not (os.path.isfile(srcf) and os.path.getsize(srcf) > 0):
                 continue
             dest = os.path.join(rdir, base + ext)
+            if os.path.normcase(os.path.abspath(dest)) in locked and os.path.isfile(dest):
+                log("  ▶ 已有通过验收的成片，保留不覆盖：%s" % dest)
+                continue
             tmp = dest + ".part"
             shutil.copyfile(srcf, tmp)
             os.replace(tmp, dest)
@@ -2841,9 +2855,9 @@ def _save_review_candidate(workdir, date, pid, disp, reason, stage=None, seg=Non
     rj = os.path.join(workdir, "reports", "review", pid + ".json")
     delivery.atomic_json(rj, rec)
     if kept.get("review_mp4"):
-        log("  ▶ 待复核成片已保留：%s" % kept["review_mp4"])
+        log("  ▶ 成片已保存：%s（自动检查未通过，原因见 reports/review/）" % kept["review_mp4"])
     else:
-        log("  ▶ 待复核记录已更新（本次无可保留成片）：%s" % rj)
+        log("  ▶ 检查记录已更新（本次无可保存成片）：%s" % rj)
     return kept.get("review_mp4")
 
 
@@ -3133,7 +3147,7 @@ def _run(args):
                 continue
             review_only = bool(seg.get("needs_review"))
             if review_only:
-                log("待人工复核（仍先产出复核成片，不算正式交付）：" + disp)
+                log("待人工确认（识别阶段标记，照常出片）：" + disp)
             seg = dict(seg, performance_id=pid)
             tmp = None
             stage = None
@@ -3166,7 +3180,7 @@ def _run(args):
                 if NO_RENDER:
                     raise PreRenderGateError("未渲染")
                 if review_only:
-                    # 复核项也要先出片给人看：不进 manifest，只放 review/ 目录。
+                    # 识别阶段标记的也照常出片：直接存 cuts/<date>/，不进 manifest。
                     _save_review_candidate(args.workdir, args.date, pid, disp,
                                            "识别阶段标记待人工复核（时长/顺序/识别置信度）",
                                            stage=stage, seg=seg, src=src)
@@ -3195,12 +3209,12 @@ def _run(args):
                     try:
                         _mp4_stage = os.path.join(stage, base + ".mp4") if stage else ""
                         if _mp4_stage and os.path.isfile(_mp4_stage) and os.path.getsize(_mp4_stage) > 0:
-                            # 已渲出的候选（QC/G8/发布前验收不过）必须留给人工复核。
+                            # 已渲出的成片（QC/G8/发布前验收不过）也直接存进成片目录。
                             _save_review_candidate(args.workdir, args.date, pid, disp, reason,
                                                    stage=stage, seg=seg, src=src)
                         elif isinstance(exc, PreRenderGateError) and not args.raw_cut and stage:
-                            # 渲前拦截/待复核：仍然先渲一版供人工看（不进入正式台账）。
-                            log("  ↻ 仍先产出待复核成片（不进入正式交付）")
+                            # 渲前拦截：仍然先渲一版存进成片目录（不写正式台账）。
+                            log("  ↻ 仍先产出一版成片（不写正式台账）")
                             REVIEW_CANDIDATE = True
                             try:
                                 produce_one(ffmpeg, ffprobe, src, seg, stage, disp,
@@ -3208,7 +3222,7 @@ def _run(args):
                                             scheme_override=args.scheme, cache=cache,
                                             source_key=source_key)
                             except Exception as exc2:
-                                log("  ✗ 待复核成片未产出：%s" % str(exc2)[:200])
+                                log("  ✗ 成片未产出：%s" % str(exc2)[:200])
                             finally:
                                 REVIEW_CANDIDATE = False
                             _save_review_candidate(args.workdir, args.date, pid, disp, reason,
@@ -3217,7 +3231,7 @@ def _run(args):
                             _save_review_candidate(args.workdir, args.date, pid, disp, reason,
                                                    stage=None, seg=seg, src=src)
                     except Exception as exc2:
-                        log("  ⚠ 待复核成片保留失败：%s" % str(exc2)[:200])
+                        log("  ⚠ 成片保存失败：%s" % str(exc2)[:200])
             finally:
                 if tmp and (NO_RENDER or args.no_qc):
                     log("调试文件保留于 " + tmp)
@@ -3228,7 +3242,7 @@ def _run(args):
     if args.dry_run:
         log("预览结束，未交付")
         return 0
-    log("交付 %d 首，失败或待复核 %d 首" % (completed, qc_fail))
+    log("自动验收通过 %d 首，未通过 %d 首（成片均已存入成片目录）" % (completed, qc_fail))
     return 0 if completed and not qc_fail else 3
 
 

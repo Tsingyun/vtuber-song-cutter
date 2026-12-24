@@ -103,15 +103,16 @@ def test_auto_missing(tmp_path, monkeypatch):
     assert auto.main() != 0
 
 
-def test_review_still_renders_candidate(run, tmp_path):
-    """复核项不写正式台账，但必须先产出成片供人工看。"""
+def test_review_still_renders_into_output_dir(run, tmp_path):
+    """复核项不写正式台账，但成片照常存进 cuts/<日期>/（不再分 review/ 子目录）。"""
     for song in run.songs:
         song["needs_review"] = True
     assert run("--force") != 0
     assert len(run.calls) == 2 and not run.mf.exists()
-    review_dir = tmp_path / "cuts" / "2026-01-01" / "review"
-    kept = sorted(review_dir.glob("*.mp4"))
+    out_dir = tmp_path / "cuts" / "2026-01-01"
+    kept = sorted(out_dir.glob("*.mp4"))
     assert len(kept) == 2 and all(p.stat().st_size > 0 for p in kept)
+    assert not (out_dir / "review").exists()
     recs = sorted((tmp_path / "reports" / "review").glob("*.json"))
     assert len(recs) == 2
     for p in recs:
@@ -119,7 +120,7 @@ def test_review_still_renders_candidate(run, tmp_path):
         assert d["needs_review"] is True and Path(d["review_mp4"]).is_file()
 
 
-def test_failed_qc_keeps_review_copy(run, tmp_path, monkeypatch):
+def test_failed_qc_saves_cut_in_output_dir(run, tmp_path, monkeypatch):
     calls = []
 
     def qc(*a, **kw):
@@ -133,14 +134,17 @@ def test_failed_qc_keeps_review_copy(run, tmp_path, monkeypatch):
     assert run("--force") == 3
     songs = run.rows()
     assert len(songs) == 1 and songs[0]["qc"]["passed"] is True
-    kept = list((tmp_path / "cuts" / "2026-01-01" / "review").glob("*.mp4"))
-    assert len(kept) == 1 and kept[0].read_text() == "1"
+    out_dir = tmp_path / "cuts" / "2026-01-01"
+    kept = sorted(out_dir.glob("*.mp4"))
+    assert len(kept) == 2 and sorted(p.read_text() for p in kept) == ["1", "2"]
+    assert not (out_dir / "review").exists()
     rec = json.loads(next((tmp_path / "reports" / "review").glob("*.json")).read_bytes())
-    assert rec["needs_review"] is True and Path(rec["review_mp4"]) == kept[0]
+    assert rec["needs_review"] is True and Path(rec["review_mp4"]).parent == out_dir
+    assert Path(rec["review_mp4"]).read_text() == "1"
     assert "自检" in rec["reason"]
 
 
-def test_gate_blocked_still_renders_review(run, tmp_path, monkeypatch):
+def test_gate_blocked_still_renders_into_output_dir(run, tmp_path, monkeypatch):
     date = "2026-01-01"
     calls = []
 
@@ -154,8 +158,10 @@ def test_gate_blocked_still_renders_review(run, tmp_path, monkeypatch):
     assert run("--limit", "1", "--force") == 3
     assert calls == [False, True] and sc.REVIEW_CANDIDATE is False
     assert not run.mf.exists()
-    kept = list((tmp_path / "cuts" / date / "review").glob("*.mp4"))
+    out_dir = tmp_path / "cuts" / date
+    kept = list(out_dir.glob("*.mp4"))
     assert len(kept) == 1 and kept[0].read_text() == "draft"
+    assert not (out_dir / "review").exists()
     rec = json.loads(next((tmp_path / "reports" / "review").glob("*.json")).read_bytes())
     assert rec["needs_review"] is True and "G3" in rec["reason"]
 
